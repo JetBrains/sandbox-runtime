@@ -32,8 +32,8 @@ jobs:
 
       - run: ./scripts/check-modifications.sh
 
-      # Same system dependencies integration-tests.yml installs on its macOS lane; srt shells out to rg.
-      - run: brew install ripgrep zsh
+      # Ensure ripgrep (`rg`) is available (`zsh` is part of macOS `/bin/zsh`); avoid slow Homebrew auto-updates.
+      - run: command -v rg >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 brew install ripgrep
 
       - run: npm ci
 
@@ -87,8 +87,19 @@ jobs:
         with:
           bun-version: 1.4.2
 
-      - if: matrix.os == 'darwin'
-        run: brew install ripgrep
+      - name: Ensure ripgrep (macOS)
+        if: matrix.os == 'darwin'
+        run: |
+          if command -v rg >/dev/null 2>&1; then
+            rg --version
+          elif [ "${{ matrix.arch }}" = "x64" ]; then
+            curl -fsSL https://github.com/BurntSushi/ripgrep/releases/download/14.1.1/ripgrep-14.1.1-x86_64-apple-darwin.tar.gz | tar -xz
+            sudo install -m 755 ripgrep-14.1.1-x86_64-apple-darwin/rg /usr/local/bin/rg
+            rm -rf ripgrep-14.1.1-x86_64-apple-darwin
+            rg --version
+          else
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install ripgrep
+          fi
 
       - if: matrix.os == 'linux'
         run: |
