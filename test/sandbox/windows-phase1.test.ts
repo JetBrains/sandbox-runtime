@@ -7,7 +7,9 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -547,6 +549,51 @@ describe.if(isWindows)(
         expect(mainHelp.stdout).toContain('--bin-shell <shell>')
         expect(mainHelp.stdout).toContain('--unrestricted-network')
         expect(mainHelp.stdout).toContain('windows-status')
+
+        // 4. Verify `srt.exe windows-install --no-wfp --skip-profile-grant --elevate`
+        //    actually forwards `--no-wfp` to the co-located `srt-win.exe` (Commander `--no-*` regression guard!)
+        const logFile = join(baseDir, 'mock-srt-win-calls.jsonl')
+        const mockSrc = join(baseDir, 'mock-srt-win.ts')
+        writeFileSync(
+          mockSrc,
+          `import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n');
+const userObj = {
+  user: { exists: true, sid: 'S-1-5-21-1-1', group_exists: true, group_sid: 'S-1-5-21-1-2', in_builtin_users: true, in_sandbox_group: true, hidden_from_logon: true },
+  cred_present: true, marker_version: 3, setup_version: 3, wfp_mode: 'none', allow_loopback: null,
+  real_user_sid: 'S-1-5-21-1-3', seclogon: 'ok', profile_grant: { state: 'none' }, persistent_grants: { state: 'none', roots: [] },
+  capabilities: ${JSON.stringify(ALL_CAPS)}
+};
+const wfpObj = { state: 'absent', filters: 0, wfp_mode: 'none', allow_loopback: false };
+if (args.includes('user') && args.includes('status')) {
+  console.log(JSON.stringify(userObj));
+} else if (args.includes('wfp') && args.includes('status')) {
+  console.log(JSON.stringify(wfpObj));
+} else if (args.includes('status')) {
+  console.log(JSON.stringify({ user: userObj, wfp: wfpObj, ambient: { paths: [] } }));
+}
+`,
+        )
+        const mockCompile = child_process.spawnSync(
+          process.execPath,
+          ['build', '--compile', mockSrc, '--outfile', srtWinExe],
+          { encoding: 'utf8', timeout: 60_000 },
+        )
+        expect(mockCompile.status).toBe(0)
+
+        const mockInstall = child_process.spawnSync(
+          srtExe,
+          ['windows-install', '--no-wfp', '--skip-profile-grant', '--elevate'],
+          { cwd: tmpdir(), encoding: 'utf8', timeout: 15_000 },
+        )
+        expect(mockInstall.status).toBe(0)
+        expect(mockInstall.stdout).toContain('WFP:   none (--no-wfp')
+        const recordedCalls = readFileSync(logFile, 'utf8')
+          .trim()
+          .split('\n')
+          .map(l => JSON.parse(l) as string[])
+        expect(recordedCalls[0]).toEqual(['--srt-win', 'install', '--no-wfp'])
       } finally {
         const topDir = join(baseDir, '..', '..')
         rmSync(topDir, { recursive: true, force: true })

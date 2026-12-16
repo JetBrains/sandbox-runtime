@@ -168,6 +168,7 @@ import {
   isResolvedAddressDenied,
   type ResolvedAddressGuard,
 } from './resolved-address-guard.js'
+import { lookup as dnsLookup } from 'node:dns'
 import { EOL } from 'node:os'
 import { dirname } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -719,7 +720,11 @@ function recordOutboundDeny(
 
 /** Direct-dial `lookup` for the proxies: the current guard's, with a refusal recorded as a violation. */
 const directLookup: DirectLookup =
-  (port, encodedCommand) => (hostname, options, callback) =>
+  (port, encodedCommand) => (hostname, options, callback) => {
+    if (config?.network.unrestricted === true) {
+      dnsLookup(hostname, options, callback)
+      return
+    }
     resolvedAddressGuard.lookupFor(port)(
       hostname,
       options,
@@ -730,6 +735,7 @@ const directLookup: DirectLookup =
         callback(err, address, family)
       },
     )
+  }
 
 /**
  * The request URL as it should appear in a model-visible violation line: as

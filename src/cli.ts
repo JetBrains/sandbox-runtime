@@ -272,7 +272,8 @@ async function main(): Promise<void> {
             allowLoopback: Boolean(o.allowLoopback),
             sandboxUser: o.sandboxUser as string | undefined,
             force: Boolean(o.force),
-            noWfp: Boolean(o.noWfp),
+            // Commander maps `.option('--no-wfp')` to `o.wfp === false`.
+            noWfp: o.wfp === false || Boolean(o.noWfp),
             skipProfileGrant: Boolean(o.skipProfileGrant),
             profileExclude: o.profileExclude as string[],
             profileInclude: o.profileInclude as string[],
