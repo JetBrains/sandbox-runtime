@@ -68,12 +68,20 @@ jobs:
             os: linux
             runner: ubuntu-24.04-arm
             target: bun-linux-arm64
+          - arch: x64
+            os: win32
+            runner: windows-latest
+            target: bun-windows-x64-baseline
+          - arch: arm64
+            os: win32
+            runner: windows-11-arm
+            target: bun-windows-arm64
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: ${{ matrix.os == 'win32' && '24' || '22' }}
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -99,13 +107,22 @@ jobs:
           }
           EOF
 
-      - run: npm ci
+      - name: Setup Rust (Windows)
+        if: matrix.os == 'win32'
+        shell: pwsh
+        run: rustup toolchain install
+
+      - name: Install npm dependencies
+        env:
+          HUSKY: '0'
+        run: npm ci
 
       - name: Resolve version
         id: version
-        run: echo "version=$(tr -d '[:space:]' < JB_VERSION)" >> "$GITHUB_OUTPUT"
+        run: bun -e "import fs from 'node:fs'; fs.appendFileSync(process.env.GITHUB_OUTPUT, 'version=' + fs.readFileSync('JB_VERSION', 'utf8').trim() + '\n')"
 
-      - name: Build single-file executable
+      - name: Build single-file executable (macOS / Linux)
+        if: matrix.os != 'win32'
         env:
           ASSET: srt-${{ steps.version.outputs.version }}-${{ matrix.os }}-${{ matrix.arch }}
         run: |
@@ -136,7 +153,8 @@ jobs:
           npm run build
           bun test test/sandbox/seccomp-filter.test.ts test/sandbox/seccomp-fail-closed.test.ts test/sandbox/linux-dependency-error.test.ts
 
-      - name: Smoke test
+      - name: Smoke test (macOS / Linux)
+        if: matrix.os != 'win32'
         env:
           ASSET: srt-${{ steps.version.outputs.version }}-${{ matrix.os }}-${{ matrix.arch }}
           HELPER: apply-seccomp-${{ steps.version.outputs.version }}-linux-${{ matrix.arch }}
@@ -147,7 +165,8 @@ jobs:
             ./scripts/smoke-test-srt.sh "./$ASSET"
           fi
 
-      - name: Checksum
+      - name: Checksum (macOS / Linux)
+        if: matrix.os != 'win32'
         env:
           ASSET: srt-${{ steps.version.outputs.version }}-${{ matrix.os }}-${{ matrix.arch }}
           HELPER: apply-seccomp-${{ steps.version.outputs.version }}-linux-${{ matrix.arch }}
@@ -157,11 +176,67 @@ jobs:
             shasum -a 256 "$HELPER" | tee "$HELPER.sha256"
           fi
 
+      - name: Build srt.exe and srt-win.exe (Windows)
+        if: matrix.os == 'win32'
+        shell: pwsh
+        env:
+          VER: ${{ steps.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          BUN_TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          cargo test   --release --locked --manifest-path vendor/srt-win-src/Cargo.toml
+          cargo clippy --release --locked --manifest-path vendor/srt-win-src/Cargo.toml --all-targets -- -D warnings
+          npm run build:srt-win
+
+          $srtWinOut = "srt-win-$env:VER-win32-$env:ARCH.exe"
+          Copy-Item "vendor/srt-win/$env:ARCH/srt-win.exe" $srtWinOut -Force
+
+          $srtOut = "srt-$env:VER-win32-$env:ARCH.exe"
+          bun build --compile --target="$env:BUN_TARGET" src/cli.ts --outfile "$srtOut"
+
+          bun test test/sandbox/windows-phase1.test.ts
+
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          foreach ($asset in @($srtOut, $srtWinOut)) {
+            if (-not (Test-Path $asset)) { throw "Expected asset $asset not found" }
+            $digest = (Get-FileHash -Algorithm SHA256 -Path $asset).Hash.ToLowerInvariant()
+            $line = "$digest  $asset`n"
+            [System.IO.File]::WriteAllText("$asset.sha256", $line, $utf8NoBom)
+            Write-Host $line.TrimEnd()
+          }
+
+      - name: Smoke test (Windows)
+        if: matrix.os == 'win32'
+        shell: pwsh
+        env:
+          VER: ${{ steps.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh scripts/smoke-test-srt-win.ps1 "srt-$env:VER-win32-$env:ARCH.exe" "srt-win-$env:VER-win32-$env:ARCH.exe"
+
+      - name: Cleanup srt-win state (Windows)
+        if: always() && matrix.os == 'win32'
+        shell: pwsh
+        env:
+          VER: ${{ steps.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $helper = "srt-win-$env:VER-win32-$env:ARCH.exe"
+          if (Test-Path $helper) {
+            pwsh vendor/srt-win-src/ci/cleanup.ps1 $helper
+          }
+
       - uses: actions/upload-artifact@v4
         with:
           name: srt-${{ matrix.os }}-${{ matrix.arch }}
           path: |
             srt-${{ steps.version.outputs.version }}-${{ matrix.os }}-${{ matrix.arch }}*
+            srt-win-${{ steps.version.outputs.version }}-win32-${{ matrix.arch }}*
             apply-seccomp-${{ steps.version.outputs.version }}-linux-${{ matrix.arch }}*
             THIRD-PARTY-linux-${{ matrix.arch }}
           if-no-files-found: error
@@ -209,6 +284,9 @@ jobs:
           pattern: srt-*
           merge-multiple: true
 
+      - name: Setup Rust toolchain
+        run: rustup toolchain install
+
       - name: Assemble third-party notices
         run: |
           npm ci --ignore-scripts
@@ -227,7 +305,7 @@ jobs:
         run: |
           gh release create "jb-v${version}" \
             --title "srt ${version} (JetBrains build)" \
-            --notes "Standalone macOS and Linux builds of srt ${version} for JetBrains Junie. Linux requires system bubblewrap, socat and ripgrep. Install the matching Linux helper beside srt as apply-seccomp. Consumers must verify the .sha256 assets. See MODIFICATIONS and docs/jetbrains-build.md for scope, baseline and licensing." \
+            --notes "Standalone macOS, Linux and Windows builds of srt ${version} for JetBrains Junie. Linux requires system bubblewrap, socat and ripgrep; install apply-seccomp beside srt. Windows requires installing the matching srt-win.exe beside srt.exe. Consumers must verify the .sha256 assets. See MODIFICATIONS and docs/jetbrains-build.md for scope, baseline and licensing." \
             "srt-${version}-darwin-arm64" \
             "srt-${version}-darwin-arm64.sha256" \
             "srt-${version}-darwin-x64" \
@@ -240,6 +318,14 @@ jobs:
             "apply-seccomp-${version}-linux-arm64.sha256" \
             "apply-seccomp-${version}-linux-x64" \
             "apply-seccomp-${version}-linux-x64.sha256" \
+            "srt-${version}-win32-arm64.exe" \
+            "srt-${version}-win32-arm64.exe.sha256" \
+            "srt-${version}-win32-x64.exe" \
+            "srt-${version}-win32-x64.exe.sha256" \
+            "srt-win-${version}-win32-arm64.exe" \
+            "srt-win-${version}-win32-arm64.exe.sha256" \
+            "srt-win-${version}-win32-x64.exe" \
+            "srt-win-${version}-win32-x64.exe.sha256" \
             LICENSE \
             MODIFICATIONS \
             THIRD-PARTY

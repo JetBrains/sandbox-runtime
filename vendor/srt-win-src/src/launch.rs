@@ -489,7 +489,24 @@ fn proxy_name_spelling(name: &str) -> Option<&'static str> {
 /// Public so `main.rs`'s self-elevate path can rebuild
 /// `lpParameters` from `std::env::args()`.
 pub fn quote_arg(a: &str) -> String {
-    if !a.is_empty() && !a.chars().any(|c| matches!(c, ' ' | '\t' | '"' | '\\')) {
+    quote_arg_where(a, |c| matches!(c, ' ' | '\t' | '\n' | '\r' | '"' | '\\'))
+}
+
+/// Quoting for Cygwin / MSYS2 targets (`bash.exe`, `sh.exe`, `zsh.exe`)
+/// spawned from a native Win32 process: `msys-2.0.dll`'s `build_argv`
+/// splits unquoted `\n`/`\r`, strips unquoted `'`, and glob-expands
+/// unquoted `*`/`?`/`[`, whereas inside `"…"` all of those stay literal.
+fn quote_msys_arg(a: &str) -> String {
+    quote_arg_where(a, |c| {
+        matches!(
+            c,
+            ' ' | '\t' | '\n' | '\r' | '"' | '\\' | '\'' | '*' | '?' | '['
+        )
+    })
+}
+
+fn quote_arg_where(a: &str, needs_quotes: impl Fn(char) -> bool) -> String {
+    if !a.is_empty() && !a.chars().any(needs_quotes) {
         return a.to_string();
     }
     let mut out = String::with_capacity(a.len() + 2);
@@ -523,6 +540,21 @@ pub fn quote_arg(a: &str) -> String {
     }
     out.push('"');
     out
+}
+
+fn target_is_msys_shell(exe: &Path) -> bool {
+    exe.file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| {
+            let s = s.trim_end_matches(['.', ' ']);
+            s.eq_ignore_ascii_case("bash.exe")
+                || s.eq_ignore_ascii_case("bash")
+                || s.eq_ignore_ascii_case("sh.exe")
+                || s.eq_ignore_ascii_case("sh")
+                || s.eq_ignore_ascii_case("zsh.exe")
+                || s.eq_ignore_ascii_case("zsh")
+        })
+        .unwrap_or(false)
 }
 
 fn target_is_cmd(exe: &Path) -> bool {
@@ -595,9 +627,14 @@ pub fn build_cmdline(exe: &Path, args: &[String]) -> String {
             s.push('"');
         }
         None => {
+            let msys = target_is_msys_shell(exe);
             for a in args {
                 s.push(' ');
-                s.push_str(&quote_arg(a));
+                if msys {
+                    s.push_str(&quote_msys_arg(a));
+                } else {
+                    s.push_str(&quote_arg(a));
+                }
             }
         }
     }
@@ -794,6 +831,91 @@ mod tests {
         let args = vec![r#"a "b"#.into()];
         let line = build_cmdline(exe, &args);
         assert!(line.ends_with(r#""a \"b""#), "got: {line}");
+    }
+
+    #[test]
+    fn build_cmdline_msys_bash_quotes_multiline_single_quotes_and_globs() {
+        let exe = Path::new(r"C:\Program Files\Git\bin\bash.exe");
+        assert_eq!(
+            build_cmdline(exe, &["-c".into(), "true\nfalse".into()]),
+            "\"C:\\Program Files\\Git\\bin\\bash.exe\" -c \"true\nfalse\""
+        );
+        assert_eq!(
+            build_cmdline(exe, &["-c".into(), "'abc'".into()]),
+            r#""C:\Program Files\Git\bin\bash.exe" -c "'abc'""#
+        );
+        assert_eq!(
+            build_cmdline(exe, &["-c".into(), "*".into()]),
+            r#""C:\Program Files\Git\bin\bash.exe" -c "*""#
+        );
+    }
+
+    #[test]
+    fn git_bash_executes_multiline_quotes_globs_stdin_cwd_and_exit_code() {
+        use std::io::{Read, Write};
+        use std::os::windows::process::CommandExt;
+
+        let candidates = [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+        ];
+        let Some(bash) = candidates.iter().map(Path::new).find(|p| p.exists()) else {
+            return;
+        };
+
+        let work = std::env::temp_dir().join(format!("srt-bash-test-{}", std::process::id()));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("alpha.txt"), b"x").unwrap();
+        std::fs::write(work.join("beta.txt"), b"y").unwrap();
+
+        let script = "read -r first_line\n\
+                      second=$(cat)\n\
+                      lit='single \"quoted\" * ? [a]'\n\
+                      pwd_win=$(pwd -W)\n\
+                      printf 'LINE1=%s\\nREST=%s\\nLIT=%s\\nPWD=%s\\n' \"$first_line\" \"$second\" \"$lit\" \"$pwd_win\"\n\
+                      exit 37";
+        let full_cmdline = build_cmdline(bash, &["-c".into(), script.into()]);
+        // Strip argv[0] so Command::raw_arg passes the exact tail build_cmdline generated.
+        let tail = full_cmdline
+            .strip_prefix(&quote_arg(bash.to_str().unwrap()))
+            .expect("prefixed by quoted exe")
+            .trim_start();
+
+        let mut child = std::process::Command::new(bash)
+            .raw_arg(tail)
+            .current_dir(&work)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn Git bash.exe");
+        {
+            let mut sin = child.stdin.take().unwrap();
+            sin.write_all(b"piped-header\npiped-body-line\n").unwrap();
+        }
+        let mut out = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut out).unwrap();
+        let mut err = String::new();
+        child.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+        let status = child.wait().unwrap();
+        let _ = std::fs::remove_dir_all(&work);
+
+        assert_eq!(status.code(), Some(37), "stderr={err}\nstdout={out}");
+        assert!(out.contains("LINE1=piped-header\n"), "stdout={out}");
+        assert!(out.contains("REST=piped-body-line\n"), "stdout={out}");
+        // Single quotes, double quotes, and `* ? [a]` must NOT glob-expand to alpha.txt/beta.txt!
+        assert!(
+            out.contains("LIT=single \"quoted\" * ? [a]\n"),
+            "glob or quote mangled in stdout={out}"
+        );
+        let want_cwd = work.to_str().unwrap().replace('\\', "/").to_lowercase();
+        let got_pwd = out
+            .lines()
+            .find_map(|l| l.strip_prefix("PWD="))
+            .unwrap_or("")
+            .replace('\\', "/")
+            .to_lowercase();
+        assert_eq!(got_pwd, want_cwd, "cwd mismatch: {out}");
     }
 
     fn os(pairs: &[(&str, &str)]) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {

@@ -158,9 +158,16 @@ enum Cmd {
         #[arg(long)]
         sandbox_user: Option<String>,
         /// Replace an existing install whose port-range, loopback
-        /// mode or sandbox-user name differs (otherwise exits 13).
+        /// mode, WFP mode or sandbox-user name differs (otherwise exits 13).
         #[arg(long)]
         force: bool,
+        /// Provision the `srt-sandbox` user, `sandbox-runtime-users`
+        /// group, setup marker (`wfp_mode = "none"`) and ambient
+        /// write-deny ACEs WITHOUT installing WFP network filters.
+        /// Sessions on this install require `--unrestricted-network` /
+        /// `network.unrestricted: true`.
+        #[arg(long, conflicts_with_all = ["allow_loopback", "proxy_port_range"])]
+        no_wfp: bool,
     },
     /// Remove the srt-win WFP filters under the sublayer and the
     /// `srt-sandbox` account, its credential file, and the setup
@@ -259,6 +266,12 @@ enum Cmd {
         /// and the exit code is 19.
         #[arg(long)]
         allow_loopback: bool,
+        /// Run with unrestricted network access (`network.unrestricted: true`).
+        /// Required when the machine was installed with `srt-win install --no-wfp`;
+        /// skips the WFP loopback-mode check while enforcing full filesystem ACL
+        /// and write-restricted token isolation.
+        #[arg(long)]
+        unrestricted_network: bool,
         /// Per-exec read-deny: add an additive `(D;OICI;FA;;;<sb>)`
         /// ACE for the sandbox user on `<PATH>` (and a parent
         /// `FILE_DELETE_CHILD` DENY) for the lifetime of this exec
@@ -1023,6 +1036,12 @@ fn user_status_json() -> anyhow::Result<serde_json::Value> {
         "setup_version": install::SETUP_VERSION,
         "marker_user_sid": setup.as_ref()
             .map(|s| s.sandbox_user_sid.as_str()),
+        "wfp_mode": setup.as_ref().map(|s| s.wfp_mode.as_str()),
+        "allow_loopback": setup.as_ref().and_then(|s| {
+            (s.wfp_mode == install::WfpMode::Wfp)
+                .then(|| install::read_allow_loopback().ok())
+                .flatten()
+        }),
         // The calling (real) user's SID — surfaced for diagnostics.
         "real_user_sid": srt_win::sid::current_user_sid()?,
         "ca_cert_thumb": ca.map(|c| c.thumb()).transpose()?,
@@ -1058,8 +1077,22 @@ fn wfp_status(sublayer: &windows::core::GUID) -> anyhow::Result<srt_win::wfp::Wf
     // An unreadable record is treated as none here; `wfp verify` and
     // `exec` fail on it and say why.
     let recorded = install::read_loopback_mode(sublayer).ok().flatten();
-    Ok(wfp::apply_recorded_loopback(st, recorded))
+    let mut st = wfp::apply_recorded_loopback(st, recorded);
+    if let Ok(Some(mode)) = install::read_wfp_mode() {
+        st.wfp_mode = Some(mode.as_str());
+        if mode == install::WfpMode::None && st.state == "cannot-read" {
+            st.hint = Some(
+                "installed with --no-wfp (wfp_mode=none); no WFP filters were installed by srt-win"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(st)
 }
+
+/// Exit code when a WFP-dependent operation (`exec` without `--unrestricted-network`,
+/// or `wfp verify`) runs against an install created with `--no-wfp`.
+const EXIT_WFP_NOT_INSTALLED: i32 = 27;
 
 /// Exit code of a launch that failed on [`srt_win::logon::SeclogonDisabled`].
 const EXIT_SECLOGON_DISABLED: i32 = 18;
@@ -1354,8 +1387,14 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             allow_loopback,
             sandbox_user,
             force,
+            no_wfp,
         } => {
             use srt_win::{install, user};
+            let want_wfp_mode = if no_wfp {
+                install::WfpMode::None
+            } else {
+                install::WfpMode::Wfp
+            };
             // The range is validated before the elevation prompt: one
             // that will be refused should not cost a prompt.
             let range = match &proxy_port_range {
@@ -1378,20 +1417,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             }
             let sl = resolve_sublayer(&sublayer_guid)?;
             let name = sandbox_user.as_deref().unwrap_or(user::SANDBOX_USER);
-            // Idempotency / conflict pre-check. With a DIFFERENT
-            // port-range, loopback mode or sandbox-user name
-            // and no --force, refuse
-            // (exit 13) so an unintended config drift surfaces
-            // instead of silently overwriting. With the SAME config,
-            // only return early when the install is COMPLETE — i.e.
-            // the sandbox user is provisioned and the marker is
-            // current. A partial install falls through and the
-            // (idempotent) steps below complete it. A pre-existing
-            // install whose tags lack a port_range (legacy) is
-            // treated as "different" and requires --force.
             let existing = install::read_setup().ok().flatten();
-            // Shared by the early-out completeness check and the
-            // stamping step below (env reads + a stat per entry).
             let ambient_targets = srt_win::ambient::ambient_deny_targets();
             let name_changed = existing.as_ref().is_some_and(|s| s.sandbox_user != name);
             if !force
@@ -1403,6 +1429,75 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 std::process::exit(13);
             }
             if !force
+                && let Some(s) = existing.as_ref()
+                && s.wfp_mode != want_wfp_mode
+            {
+                eprintln!(
+                    "srt-win: error: already installed with wfp_mode={}, sandbox_user='{}'; \
+                     requested wfp_mode={}, sandbox_user='{name}'. Pass --force to replace, \
+                     or run `srt-win uninstall` first.",
+                    s.wfp_mode.as_str(),
+                    s.sandbox_user,
+                    want_wfp_mode.as_str(),
+                );
+                std::process::exit(13);
+            }
+            if no_wfp {
+                if !force
+                    && let Ok(st) = wfp::filter_status(&sl)
+                    && st.state == "installed"
+                {
+                    eprintln!(
+                        "srt-win: error: WFP filters are already installed under sublayer {sl:?}; \
+                         requested --no-wfp. Pass --force to remove them and switch to --no-wfp, \
+                         or run `srt-win uninstall` first.",
+                    );
+                    std::process::exit(13);
+                }
+                if !force && existing.is_some() {
+                    if name_changed {
+                        let have_name = existing
+                            .as_ref()
+                            .map(|s| s.sandbox_user.as_str())
+                            .unwrap_or("<none>");
+                        eprintln!(
+                            "srt-win: error: already installed with wfp_mode=none, \
+                             sandbox_user='{have_name}'; requested sandbox_user='{name}'. \
+                             Pass --force to replace, or run `srt-win uninstall` first.",
+                        );
+                        std::process::exit(13);
+                    }
+                    let us = user::status(name)?;
+                    let mv = existing.as_ref().map(|s| s.marker_version);
+                    let ambient_ok = || match &existing {
+                        Some(s) => install::ambient_complete(&s.sandbox_user_sid, &ambient_targets),
+                        None => false,
+                    };
+                    if us.exists
+                        && us.in_sandbox_group
+                        && mv == Some(install::SETUP_VERSION)
+                        && existing.as_ref().map(|s| s.wfp_mode) == Some(install::WfpMode::None)
+                        && wfp::filter_status(&sl)
+                            .map(|st| st.state == "absent")
+                            .unwrap_or(true)
+                        && install::cred_present()
+                        && install::runner_store_ready()
+                        && ambient_ok()
+                        && let Some(gsid) = us.group_sid.as_deref()
+                    {
+                        if let Err(e) = user::apply_logon_denials(gsid) {
+                            eprintln!(
+                                "srt-win: warning: re-asserting logon denials: {e:#} — completing full install",
+                            );
+                        } else {
+                            eprintln!(
+                                "srt-win: already installed (wfp_mode=none, sandbox_user='{name}'); no changes",
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+            } else if !force
                 && let Ok(st) = wfp::filter_status(&sl)
                 && st.state == "installed"
             {
@@ -1435,28 +1530,16 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     );
                     std::process::exit(13);
                 }
-                // Same config — early-out only if COMPLETE. The
-                // ambient half is part of completeness (an install
-                // that failed between the setup marker and the
-                // stamps must fall through and finish; a drifted
-                // ACE makes re-running install the repair), and is
-                // checked last: it reads a DACL per target, so it
-                // only runs once the cheap conjuncts pass.
                 let us = user::status(name)?;
                 let mv = existing.as_ref().map(|s| s.marker_version);
                 let ambient_ok = || match &existing {
                     Some(s) => install::ambient_complete(&s.sandbox_user_sid, &ambient_targets),
                     None => false,
                 };
-                // The credential is part of completeness: a
-                // missing/undecryptable Cred\Blob with a healthy
-                // marker must fall through and be rewritten rather
-                // than early-outing on "already installed".
-                // So is the loopback mode: the filters and the record must
-                // both have the one asked for.
                 if us.exists
                     && us.in_sandbox_group
                     && mv == Some(install::SETUP_VERSION)
+                    && existing.as_ref().map(|s| s.wfp_mode) == Some(install::WfpMode::Wfp)
                     && st.state == "installed"
                     && st.allow_loopback == allow_loopback
                     && install::read_loopback_mode(&sl)
@@ -1465,34 +1548,25 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                         .unwrap_or(false)
                         == allow_loopback
                     && install::cred_present()
+                    && install::runner_store_ready()
                     && ambient_ok()
+                    && let Some(gsid) = us.group_sid.as_deref()
                 {
-                    // Re-assert the logon-type denials BEFORE the
-                    // early-out: they must reach installs from
-                    // binaries that predate them, and a domain GPO
-                    // refresh can strip local LSA user-right
-                    // assignments between runs. Idempotent and
-                    // cheap; a failure falls through to the full
-                    // (also idempotent) install steps.
-                    if let Some(gsid) = us.group_sid.as_deref() {
-                        if let Err(e) = user::apply_logon_denials(gsid) {
-                            eprintln!(
-                                "srt-win: warning: re-asserting logon denials: {e:#} — completing full install",
-                            );
-                        } else {
-                            eprintln!(
-                                "srt-win: already installed (sublayer={sl:?}, \
-                         port_range={}-{}, sandbox_user='{name}', \
-                         filters={}); no changes",
-                                range.0, range.1, st.filters,
-                            );
-                            return Ok(());
-                        }
+                    if let Err(e) = user::apply_logon_denials(gsid) {
+                        eprintln!(
+                            "srt-win: warning: re-asserting logon denials: {e:#} — completing full install",
+                        );
+                    } else {
+                        eprintln!(
+                            "srt-win: already installed (sublayer={sl:?}, \
+                     port_range={}-{}, sandbox_user='{name}', \
+                     filters={}); no changes",
+                            range.0, range.1, st.filters,
+                        );
+                        return Ok(());
                     }
                 }
                 match mv {
-                    // An install by a build with another setup
-                    // version: the same steps bring it to this one.
                     Some(v) if v != install::SETUP_VERSION => eprintln!(
                         "srt-win: existing install has setup version {v}; \
                          upgrading it to {}",
@@ -1505,7 +1579,6 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                         us.exists, mv,
                     ),
                 }
-                // Fall through; the steps are idempotent.
             }
             // With --force and a changed name, do NOT delete the
             // prior account — it may be enterprise-managed. The old
@@ -1538,7 +1611,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 // credential file is written into it.
                 install::provision_machine_store(&pu.group_sid)
                     .context("provision machine state store")?;
-                install::write_setup(&pu)
+                install::write_setup(&pu, want_wfp_mode)
                     .context("write sandbox credential + setup marker to state DB")?;
                 Ok(pu)
             })() {
@@ -1587,42 +1660,54 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     std::process::exit(17);
                 }
             }
-            // A changing (or unreadable) loopback mode: make the record unusable
-            // FIRST, or a failure could leave it beside filters of the other mode.
-            let mode_kept = install::read_loopback_mode(&sl)
-                .is_ok_and(|recorded| recorded.unwrap_or(false) == allow_loopback);
-            if !mode_kept && let Err(e) = install::mark_loopback_mode_changing(&sl) {
-                eprintln!("srt-win: error: mark the loopback mode as changing: {e:#}");
-                std::process::exit(12);
-            }
-            if let Err(e) = wfp::install_filters(&sl, &pu.sid, range, allow_loopback) {
-                eprintln!("srt-win: error: WFP install: {e:#}");
-                std::process::exit(12);
-            }
-            // Only now that the filters are committed: the non-elevated
-            // broker goes by this record, as it cannot enumerate them.
-            if let Err(e) = install::write_loopback_mode(&sl, allow_loopback) {
-                eprintln!("srt-win: error: record loopback mode: {e:#}");
-                std::process::exit(12);
-            }
-            // Best-effort migration: a pre-v2-e install left the
-            // legacy `sandbox-runtime-net` discriminator group.
-            // Remove it now (idempotent on NERR_GroupNotFound).
-            // Uninstall does the same; doing it here means the
-            // upgrade path (re-run install) cleans up without a
-            // separate uninstall step.
-            let _ = srt_win::sam::delete_local_group("sandbox-runtime-net");
-            eprintln!(
-                "srt-win: installed (sublayer={sl:?}, \
-                 proxy_port_range={}-{}, loopback={}, \
-                 filters={})",
-                range.0,
-                range.1,
-                wfp::fmt_loopback(allow_loopback),
-                wfp::filter_count(allow_loopback),
-            );
-            if allow_loopback {
-                eprintln!("srt-win: warning: {}", wfp::open_loopback_notice());
+            if no_wfp {
+                // When `--force` replaces a prior WFP install with `--no-wfp`,
+                // remove any filters under `sl` so `srt-sandbox` is not left
+                // blocked by stale WFP rules.
+                if force
+                    && let Ok(removed) = remove_fence(&sl)
+                    && removed > 0
+                {
+                    eprintln!(
+                        "srt-win: removed {removed} prior WFP filter(s) under sublayer {sl:?}"
+                    );
+                } else {
+                    let _ = install::clear_loopback_mode(&sl);
+                }
+                let _ = srt_win::sam::delete_local_group("sandbox-runtime-net");
+                eprintln!("srt-win: installed (wfp_mode=none, no WFP filters installed)");
+            } else {
+                // A changing (or unreadable) loopback mode: make the record unusable
+                // FIRST, or a failure could leave it beside filters of the other mode.
+                let mode_kept = install::read_loopback_mode(&sl)
+                    .is_ok_and(|recorded| recorded.unwrap_or(false) == allow_loopback);
+                if !mode_kept && let Err(e) = install::mark_loopback_mode_changing(&sl) {
+                    eprintln!("srt-win: error: mark the loopback mode as changing: {e:#}");
+                    std::process::exit(12);
+                }
+                if let Err(e) = wfp::install_filters(&sl, &pu.sid, range, allow_loopback) {
+                    eprintln!("srt-win: error: WFP install: {e:#}");
+                    std::process::exit(12);
+                }
+                // Only now that the filters are committed: the non-elevated
+                // broker goes by this record, as it cannot enumerate them.
+                if let Err(e) = install::write_loopback_mode(&sl, allow_loopback) {
+                    eprintln!("srt-win: error: record loopback mode: {e:#}");
+                    std::process::exit(12);
+                }
+                let _ = srt_win::sam::delete_local_group("sandbox-runtime-net");
+                eprintln!(
+                    "srt-win: installed (sublayer={sl:?}, \
+                     proxy_port_range={}-{}, loopback={}, \
+                     filters={})",
+                    range.0,
+                    range.1,
+                    wfp::fmt_loopback(allow_loopback),
+                    wfp::filter_count(allow_loopback),
+                );
+                if allow_loopback {
+                    eprintln!("srt-win: warning: {}", wfp::open_loopback_notice());
+                }
             }
             eprintln!(
                 "srt-win: sandbox user '{}' provisioned (sid={}, \
@@ -1832,9 +1917,9 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             let r = install::read_cred().and_then(|c| {
                 let s = install::read_setup()?
                     .ok_or_else(|| anyhow!("sandbox user not provisioned"))?;
-                Ok((s.sandbox_user_sid, c))
+                Ok((s.sandbox_user_sid, s.wfp_mode, c))
             });
-            let (sb_sid, cred) = match r {
+            let (sb_sid, wfp_mode, cred) = match r {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("srt-win: error: wfp verify: {e:#}");
@@ -1847,6 +1932,22 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 // `process::exit`s instead of returning Ok(()).
                 let _ = std::io::Write::flush(&mut std::io::stdout());
                 std::process::exit(exit)
+            }
+            if wfp_mode == install::WfpMode::None {
+                let hint = "the Windows sandbox on this machine was installed with --no-wfp \
+                            (wfp_mode=none); no WFP network fence is installed. Run `srt-win \
+                            install --force` to install WFP filters, or use --unrestricted-network.";
+                eprintln!("srt-win: error: wfp verify: {hint}");
+                finish(
+                    json!({
+                        "egress_probe": "not-run",
+                        "target": target,
+                        "wfp_mode": "none",
+                        "wfp_not_installed": true,
+                        "hint": hint,
+                    }),
+                    EXIT_WFP_NOT_INSTALLED,
+                );
             }
             // `allow_loopback_mismatch` tells the host that the repair
             // is an install with THIS session's loopback mode.
@@ -1875,15 +1976,13 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             };
             // Write-restricted: the runner launches `probe egress` as a
             // lockdown child, so the connects are made under the child token.
+            let staged_runner = logon::prepare_runner_exe()?;
             let cmd = if write_restricted_token {
                 // A root with no capability SID fails the verify — never
                 // a probe under a shorter list.
                 let capability_sids = srt_win::persist::capability_sids_for(&write_root)
                     .context("wfp verify --write-root")?;
-                let exe = std::env::current_exe().context("current_exe")?;
-                let exe = exe
-                    .to_str()
-                    .ok_or_else(|| anyhow!("current_exe is not UTF-8"))?;
+                let exe = staged_runner.path_str()?;
                 let mut argv = vec![
                     exe.to_owned(),
                     SRT_WIN_DISPATCH_ARG1.to_owned(),
@@ -1915,9 +2014,18 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     allow_loopback,
                 }
             };
-            let code = logon::spawn_runner(&cred.user, &cred.pw, &sb_sid, None, &cmd, false, None)
-                .map_err(exit_if_seclogon_disabled)
-                .context("spawn runner for egress probe")?;
+            let code = logon::spawn_runner_with_exe(
+                &cred.user,
+                &cred.pw,
+                &sb_sid,
+                None,
+                &cmd,
+                false,
+                None,
+                Some(&staged_runner),
+            )
+            .map_err(exit_if_seclogon_disabled)
+            .context("spawn runner for egress probe")?;
             let Some(report) = probe::Report::decode(code) else {
                 // Not a report: exit 1 is the runner's own `Err` path, and
                 // anything else is an unmapped runner state.
@@ -2815,6 +2923,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
         // ─── exec ──────────────────────────────────────────────────
         Cmd::Exec {
             allow_loopback,
+            unrestricted_network,
             deny_read,
             deny_read_except,
             held_by,
@@ -2830,10 +2939,10 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             // Credential + setup read happens FIRST so the
             // exit-15 fast-fail (not provisioned / stale cred)
             // fires before any WFP/ACL work.
-            let (cred, sb_sid) = match install::read_cred().and_then(|c| {
+            let (cred, sb_sid, wfp_mode) = match install::read_cred().and_then(|c| {
                 let s = install::read_setup()?
                     .ok_or_else(|| anyhow!("sandbox user not provisioned"))?;
-                Ok((c, s.sandbox_user_sid))
+                Ok((c, s.sandbox_user_sid, s.wfp_mode))
             }) {
                 Ok(v) => v,
                 Err(e) => {
@@ -2845,6 +2954,16 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     std::process::exit(15);
                 }
             };
+
+            if wfp_mode == install::WfpMode::None && !unrestricted_network {
+                let msg = "the Windows sandbox on this machine was installed with --no-wfp \
+                           (no WFP network fence) and cannot enforce network restrictions. \
+                           Pass --unrestricted-network (network.unrestricted: true), or run \
+                           `srt windows-install --force` to install WFP filters.";
+                eprintln!("srt-win: error: {msg}");
+                eprintln!("{}", json!({ "code": "wfp_not_installed", "message": msg }));
+                std::process::exit(EXIT_WFP_NOT_INSTALLED);
+            }
 
             // A Secondary Logon service that cannot launch is reported
             // here, before anything is stamped or granted for the command.
@@ -2902,8 +3021,12 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 .ok();
 
             // The non-elevated broker cannot enumerate filters; the recorded
-            // loopback mode is what it can check before launching.
-            if let Err(hint) = install::require_allow_loopback(allow_loopback) {
+            // loopback mode is what it can check before launching. Skipped
+            // when `--unrestricted-network` is active (no WFP filters on a
+            // `--no-wfp` install, or allow-all proxy passthrough on WFP).
+            if !unrestricted_network
+                && let Err(hint) = install::require_allow_loopback(allow_loopback)
+            {
                 eprintln!(
                     "{}",
                     json!({ "code": "wfp_loopback_mismatch", "message": hint })
@@ -4113,5 +4236,47 @@ mod tests {
                 t(r"C:\a", read),
             ]
         );
+    }
+
+    #[test]
+    fn no_wfp_install_and_unrestricted_exec_flags_parse() {
+        let inst = Cli::try_parse_from(["srt-win", "install", "--no-wfp"]).expect("install --no-wfp");
+        assert!(matches!(
+            inst.cmd,
+            Cmd::Install {
+                no_wfp: true,
+                allow_loopback: false,
+                proxy_port_range: None,
+                ..
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["srt-win", "install", "--no-wfp", "--allow-loopback"]).is_err(),
+            "--no-wfp must conflict with --allow-loopback"
+        );
+        assert!(
+            Cli::try_parse_from(["srt-win", "install", "--no-wfp", "--proxy-port-range", "60000-60009"]).is_err(),
+            "--no-wfp must conflict with --proxy-port-range"
+        );
+
+        let ex = Cli::try_parse_from([
+            "srt-win",
+            "exec",
+            "--unrestricted-network",
+            "--write-restricted-token",
+            "--",
+            "cmd.exe",
+            "/c",
+            "echo",
+        ])
+        .expect("exec --unrestricted-network");
+        assert!(matches!(
+            ex.cmd,
+            Cmd::Exec {
+                unrestricted_network: true,
+                write_restricted_token: true,
+                ..
+            }
+        ));
     }
 }

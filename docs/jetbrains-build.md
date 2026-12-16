@@ -2,13 +2,16 @@
 
 This fork exists to ship `srt` inside the JetBrains Junie CLI instead of asking users to
 `npm install -g @anthropic-ai/sandbox-runtime`. `.github/workflows/release-junie.yml` compiles
-`src/cli.ts` into standalone macOS and Linux executables with `bun build --compile`, smoke-tests them,
-and publishes them as GitHub Release assets. Linux also ships the native `apply-seccomp` helper.
+`src/cli.ts` into standalone macOS, Linux and Windows executables with `bun build --compile`, smoke-tests them,
+and publishes them as GitHub Release assets. Linux also ships the native `apply-seccomp` helper, and Windows
+ships the native `srt-win.exe` helper.
 Junie's packaging downloads, verifies and stages them; macOS packaging also signs them.
 
 The functional changes over [`anthropics/sandbox-runtime`](https://github.com/anthropics/sandbox-runtime)
-are the `network.unrestricted` / `--unrestricted-network` option, executable-relative Linux helper
-discovery, fail-closed Unix-socket blocking and the opt-in `skipUserNamespace` option, documented in
+are the `network.unrestricted` / `--unrestricted-network` option (across macOS, Linux and Windows),
+executable-relative Linux (`apply-seccomp`) and Windows (`srt-win.exe`) helper discovery, fail-closed
+Unix-socket blocking, the opt-in `skipUserNamespace` option, Windows `--no-wfp` setup / `windows-status` /
+two-hop `%ProgramData%\sandbox-runtime-runner` staging, and `--bin-shell` / `windows.binShell`, documented in
 `MODIFICATIONS`.
 
 ---
@@ -45,7 +48,7 @@ a squashed sync, is the [`sync-upstream`](../.agents/skills/sync-upstream/SKILL.
 
 ## Versioning
 
-The version of record is the `JB_VERSION` file: `<upstream version>-jb.<n>`, currently `0.0.83-jb.1`.
+The version of record is the `JB_VERSION` file: `<upstream version>-jb.<n>`, currently `0.0.83-jb.2`.
 
 - Bump `<n>` when you rebuild the same upstream version (a workflow fix, a new dependency lockfile).
 - Bump the upstream part after merging a new upstream release, and reset `<n>` to 1.
@@ -76,7 +79,7 @@ fails. The `test` job installs `ripgrep` and `zsh` with Homebrew first, the same
 `integration-tests.yml` installs on its macOS lane.
 
 **Dry run:** trigger `Release (JetBrains)` manually (`workflow_dispatch`). It runs the tests, builds all
-four platform/architecture combinations and smoke-tests them, and skips publication on branch refs.
+six platform/architecture combinations and smoke-tests them, and skips publication on branch refs.
 
 ---
 
@@ -97,6 +100,14 @@ apply-seccomp-<version>-linux-arm64
 apply-seccomp-<version>-linux-arm64.sha256
 apply-seccomp-<version>-linux-x64
 apply-seccomp-<version>-linux-x64.sha256
+srt-<version>-win32-arm64.exe
+srt-<version>-win32-arm64.exe.sha256
+srt-<version>-win32-x64.exe
+srt-<version>-win32-x64.exe.sha256
+srt-win-<version>-win32-arm64.exe
+srt-win-<version>-win32-arm64.exe.sha256
+srt-win-<version>-win32-x64.exe
+srt-win-<version>-win32-x64.exe.sha256
 LICENSE
 MODIFICATIONS
 THIRD-PARTY
@@ -105,11 +116,12 @@ THIRD-PARTY
 Download URL template:
 
 ```
-https://github.com/JetBrains/sandbox-runtime/releases/download/jb-v<version>/srt-<version>-<os>-<arch>
+https://github.com/JetBrains/sandbox-runtime/releases/download/jb-v<version>/srt-<version>-<os>-<arch>[.exe]
 ```
 
-`<arch>` is `arm64` or `x64`; `<os>` is `darwin` or `linux`. Linux installs must verify and
-rename the matching pair to sibling files `srt` and `apply-seccomp`, both executable. Discovery uses
+`<arch>` is `arm64` or `x64`; `<os>` is `darwin`, `linux` or `win32`. Linux installs must verify and
+rename the matching pair to sibling files `srt` and `apply-seccomp`, both executable. Windows installs
+must verify and rename the matching pair to sibling files `srt.exe` and `srt-win.exe`. Discovery uses
 the executable's directory, not the working directory. Explicit helper paths and existing npm-package
 lookup remain supported. Never mix versions or architectures.
 
@@ -135,6 +147,8 @@ runtime. Signing here would only be thrown away.
 | x86-64 | `macos-15-intel` | `macos-13` was retired on 2025-12-04. This is the **last** Intel image GitHub Actions offers, available until **August 2027** — after that the x64 asset needs a different build host (a self-hosted Intel Mac, or cross-compiling and giving up the native smoke test). |
 | Linux x86-64 | `ubuntu-24.04` | `bun-linux-x64-baseline`, SSE4.2 CPU target. |
 | Linux arm64 | `ubuntu-24.04-arm` | `bun-linux-arm64`, native AArch64. |
+| Windows x86-64 | `windows-latest` | `bun-windows-x64-baseline` + `x86_64-pc-windows-msvc` `srt-win.exe`. |
+| Windows arm64 | `windows-11-arm` | `bun-windows-arm64` + `aarch64-pc-windows-msvc` `srt-win.exe`. |
 
 Each architecture is built on its own native host on purpose. `bun build --compile --target=...` can
 cross-compile, but a cross-compiled binary cannot be executed on the build host, so it could not be
@@ -236,7 +250,7 @@ that would break Junie fails here instead of in a packaged build.
 |---|---|
 | `LICENSE` | Upstream's verbatim Apache-2.0 (`Copyright 2025 Anthropic`). Apache-2.0 §4(a). |
 | `MODIFICATIONS` | States that this is a modified copy, what was changed, which upstream files were modified and where the modified source lives. Apache-2.0 §4(b). Keeping this fork public is what makes it trivially defensible. `scripts/check-modifications.sh` fails when its upstream base, `JB_VERSION` or file list no longer match the history. |
-| `THIRD-PARTY` | Generated by `scripts/collect-third-party-licenses.sh`: Bun's own license notice for the exact Bun version (MIT, plus the statically linked JavaScriptCore/WebKit under LGPL-2 with its source and relink instructions, and the other linked libraries), then the license texts of `commander`, `zod`, `@pondwader/socks5-server` and `node-forge`, which `bun build --compile` statically inlines into the binary. `node-forge` is dual BSD-3-Clause/GPL-2.0; JetBrains elects BSD-3-Clause. The script fails when the bundle's module graph contains a different package set than it credits; review the new package's license before adding it. |
+| `THIRD-PARTY` | Generated by `scripts/collect-third-party-licenses.sh`: Bun's own license notice for the exact Bun version (MIT, plus the statically linked JavaScriptCore/WebKit under LGPL-2 with its source and relink instructions, and the other linked libraries), the license texts of `commander`, `zod`, `@pondwader/socks5-server` and `node-forge` (which `bun build --compile` statically inlines into `srt`), and the license texts of all Rust crates (plus the public-domain SQLite 3 amalgamation) statically linked into Windows `srt-win.exe`. `node-forge` is dual BSD-3-Clause/GPL-2.0; JetBrains elects BSD-3-Clause. Multi-licensed Rust crates elect MIT. The script fails when either dependency graph contains an unreviewed package or license. |
 
 For Linux the workflow appends the build hosts' glibc and GCC runtime copyright/license notices and
 package versions to `THIRD-PARTY`: `apply-seccomp` statically links libc and compiler runtime code.
@@ -277,7 +291,9 @@ MODIFICATIONS
 scripts/check-modifications.sh
 scripts/smoke-test-srt.sh
 scripts/smoke-test-srt-fixture.py
+scripts/smoke-test-srt-win.ps1
 scripts/collect-third-party-licenses.sh
+test/sandbox/windows-phase1.test.ts
 docs/jetbrains-build.md
 .agents/skills/sync-upstream/SKILL.md
 ```

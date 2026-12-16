@@ -213,6 +213,22 @@ async function main(): Promise<void> {
     )
     .option('--force', 'replace an existing install with different config')
     .option(
+      '--no-wfp',
+      'provision the `srt-sandbox` account, group, setup marker ' +
+        '(wfp_mode=none) and ambient write-deny ACEs WITHOUT installing ' +
+        'WFP network filters (requires --unrestricted-network at runtime)',
+    )
+    .option(
+      '--grant-profile-read',
+      'apply the user profile read grant after provisioning (enabled by ' +
+        'default unless --skip-profile-grant is passed)',
+    )
+    .option(
+      '--elevate',
+      'request Windows UAC elevation if not already elevated (automatic ' +
+        'by default)',
+    )
+    .option(
       '--profile-exclude <path>',
       'a path inside your profile to keep unreadable in addition to the ' +
         'built-in exclusions (repeatable)',
@@ -237,9 +253,14 @@ async function main(): Promise<void> {
         const {
           installWindowsSandboxAsync,
           resolveSrtWin,
-          VENDORED_SRT_WIN_EXE,
           WINDOWS_ALLOW_LOOPBACK_EFFECT,
         } = await import('./sandbox/windows-sandbox-utils.js')
+        if (o.grantProfileRead && o.skipProfileGrant) {
+          console.error(
+            'Error: --grant-profile-read and --skip-profile-grant cannot be used together.',
+          )
+          process.exit(1)
+        }
         const range =
           typeof o.proxyPortRange === 'string'
             ? (o.proxyPortRange.split('-').map(Number) as [number, number])
@@ -251,6 +272,7 @@ async function main(): Promise<void> {
             allowLoopback: Boolean(o.allowLoopback),
             sandboxUser: o.sandboxUser as string | undefined,
             force: Boolean(o.force),
+            noWfp: Boolean(o.noWfp),
             skipProfileGrant: Boolean(o.skipProfileGrant),
             profileExclude: o.profileExclude as string[],
             profileInclude: o.profileInclude as string[],
@@ -258,9 +280,7 @@ async function main(): Promise<void> {
             // skip or undo it, before the grant is applied.
             onProfileGrantStart: notice => console.error(notice),
             onProfileGrantProgress: line => console.error(line),
-            // Our own CLI opts into the packaged exe explicitly —
-            // there is no ambient vendor fallback.
-            srtWin: resolveSrtWin({ path: VENDORED_SRT_WIN_EXE }),
+            srtWin: resolveSrtWin(),
           })
           if (r.cancelled) {
             console.error(
@@ -268,16 +288,28 @@ async function main(): Promise<void> {
             )
             process.exit(2)
           }
+          const wfpLine =
+            (r.user.wfpMode ?? r.wfp.wfpMode) === 'none'
+              ? 'none (--no-wfp; unrestricted network only)'
+              : `${r.wfp.state}, ${r.wfp.filters} filters` +
+                (r.wfp.portRange
+                  ? `, port range ${r.wfp.portRange[0]}-${r.wfp.portRange[1]}`
+                  : '')
+          const footer =
+            (r.user.wfpMode ?? r.wfp.wfpMode) === 'none'
+              ? `No logout needed — no WFP network filters were installed (\`--no-wfp\`); ` +
+                `use \`network.unrestricted: true\` or \`--unrestricted-network\`.`
+              : `No logout needed — the WFP filter keys on the dedicated ` +
+                `\`srt-sandbox\` user's SID, so your network is unaffected.` +
+                (r.wfp.allowLoopback
+                  ? `\n\n${WINDOWS_ALLOW_LOOPBACK_EFFECT}`
+                  : '')
           console.log(
             `Installed.\n` +
               `  sandbox user: ${r.user.provisioned ? 'provisioned' : 'MISSING'}` +
               (r.user.sid ? ` (${r.user.sid})` : '') +
               `\n` +
-              `  WFP:   ${r.wfp.state}, ${r.wfp.filters} filters` +
-              (r.wfp.portRange
-                ? `, port range ${r.wfp.portRange[0]}-${r.wfp.portRange[1]}`
-                : '') +
-              `\n` +
+              `  WFP:   ${wfpLine}\n` +
               `  profile read grant: ` +
               (r.profileGrant?.applied
                 ? `applied to ${r.profileGrant.result.profile} ` +
@@ -286,11 +318,7 @@ async function main(): Promise<void> {
                   `${r.profileGrant.result.skipped.length} skipped)`
                 : `NOT applied — ${r.profileGrant?.reason ?? 'unknown'}`) +
               `\n\n` +
-              `No logout needed — the WFP filter keys on the dedicated ` +
-              `\`srt-sandbox\` user's SID, so your network is unaffected.` +
-              (r.wfp.allowLoopback
-                ? `\n\n${WINDOWS_ALLOW_LOOPBACK_EFFECT}`
-                : ''),
+              footer,
           )
         } catch (e) {
           console.error(`Error: ${(e as Error).message}`)
@@ -306,18 +334,101 @@ async function main(): Promise<void> {
     )
     .option('--sublayer-guid <guid>', 'WFP sublayer GUID')
     .action(async (o: Record<string, string | undefined>) => {
-      const { uninstallWindowsSandbox, resolveSrtWin, VENDORED_SRT_WIN_EXE } =
-        await import('./sandbox/windows-sandbox-utils.js')
+      const { uninstallWindowsSandbox, resolveSrtWin } = await import(
+        './sandbox/windows-sandbox-utils.js'
+      )
       try {
         const r = uninstallWindowsSandbox({
           sublayerGuid: o.sublayerGuid,
-          srtWin: resolveSrtWin({ path: VENDORED_SRT_WIN_EXE }),
+          srtWin: resolveSrtWin(),
         })
         if (r.cancelled) {
           console.error('Uninstall cancelled at the UAC prompt.')
           process.exit(2)
         }
-        console.log('WFP filters and `srt-sandbox` account removed.')
+        console.log(
+          'Windows sandbox uninstalled (`srt-sandbox` account and any WFP filters removed).',
+        )
+      } catch (e) {
+        console.error(`Error: ${(e as Error).message}`)
+        process.exit(1)
+      }
+    })
+
+  program
+    .command('windows-status')
+    .description(
+      'Windows: check `srt-sandbox` provisioning, WFP mode/filter state, and profile read grant. ' +
+        'Exits 0 when installed and usable, 3 when not installed or reinstall is required, 1 on error.',
+    )
+    .option('--sublayer-guid <guid>', 'WFP sublayer GUID')
+    .option('--json', 'print status as JSON on stdout')
+    .action(async (o: Record<string, string | boolean | undefined>) => {
+      const {
+        checkWindowsSandboxStatusAsync,
+        getWindowsProfileReadStatusAsync,
+        resolveSrtWin,
+        windowsSetupVersionMismatch,
+      } = await import('./sandbox/windows-sandbox-utils.js')
+      try {
+        const srtWin = resolveSrtWin()
+        const sublayerGuid = o.sublayerGuid as string | undefined
+        const st = await checkWindowsSandboxStatusAsync({
+          sublayerGuid,
+          srtWin,
+        })
+        const profileGrant = st.user.profileGrant
+          ? await getWindowsProfileReadStatusAsync({ srtWin })
+          : { state: 'none' as const }
+        const wfpMode =
+          st.user.wfpMode ??
+          st.wfp.wfpMode ??
+          (st.user.provisioned && st.user.credPresent ? 'wfp' : null)
+        const reinstallRequired =
+          st.user.provisioned && st.user.credPresent
+            ? (windowsSetupVersionMismatch(st.user, sublayerGuid) ?? null)
+            : null
+        const seclogonUsable =
+          st.user.seclogon !== 'disabled' && st.user.seclogon !== 'missing'
+        const installed =
+          st.user.provisioned &&
+          st.user.credPresent &&
+          reinstallRequired === null &&
+          seclogonUsable
+        const readyForUnrestricted = installed
+        const readyForRestrictedNetwork =
+          installed &&
+          wfpMode === 'wfp' &&
+          st.wfp.state !== 'absent' &&
+          st.wfp.state !== 'loopback-mismatch'
+        const payload = {
+          installed,
+          wfpMode,
+          readyForUnrestricted,
+          readyForRestrictedNetwork,
+          reinstallRequired,
+          srtWinExe: srtWin.exe,
+          user: st.user,
+          wfp: st.wfp,
+          profileGrant,
+        }
+        if (o.json) {
+          console.log(JSON.stringify(payload))
+        } else {
+          console.log(
+            `Windows sandbox: ${installed ? 'installed' : 'NOT installed'}\n` +
+              `  srt-win: ${srtWin.exe}\n` +
+              `  sandbox user: ${st.user.provisioned ? 'provisioned' : 'missing'}` +
+              (st.user.sid ? ` (${st.user.sid})` : '') +
+              `, cred=${st.user.credPresent}\n` +
+              `  wfp mode: ${wfpMode ?? 'none'} (state=${st.wfp.state}, filters=${st.wfp.filters})\n` +
+              `  profile read grant: ${profileGrant.state}` +
+              (reinstallRequired
+                ? `\n  reinstall required: ${reinstallRequired}`
+                : ''),
+          )
+        }
+        process.exit(installed ? 0 : 3)
       } catch (e) {
         console.error(`Error: ${(e as Error).message}`)
         process.exit(1)
@@ -357,8 +468,14 @@ async function main(): Promise<void> {
     )
     .option(
       '--unrestricted-network',
-      'disable all network filtering (no proxy; not supported on Windows). ' +
-        'Filesystem restrictions still apply.',
+      'disable all network filtering (direct network on macOS/Linux and ' +
+        'Windows --no-wfp; allow-all proxy passthrough when Windows WFP is ' +
+        'installed). Filesystem restrictions still apply.',
+    )
+    .option(
+      '--bin-shell <shell>',
+      'inner shell executable or name used to run the sandboxed command ' +
+        '(e.g. Git bash.exe path, cmd, powershell)',
     )
     .allowUnknownOption()
     .action(
@@ -370,6 +487,7 @@ async function main(): Promise<void> {
           c?: string
           controlFd?: number
           unrestrictedNetwork?: boolean
+          binShell?: string
         },
       ) => {
         try {
@@ -415,26 +533,6 @@ async function main(): Promise<void> {
             case 'invalid':
               refuseSettings(loaded.reason, FILE_RULES)
               break
-          }
-
-          // Windows: srtWin.path is required (no ambient vendor
-          // fallback). When the user's config doesn't set it, this
-          // CLI opts into the packaged exe explicitly — that's our
-          // code making the choice, not a library default.
-          if (
-            process.platform === 'win32' &&
-            runtimeConfig.windows?.srtWin?.path === undefined
-          ) {
-            const { VENDORED_SRT_WIN_EXE } = await import(
-              './sandbox/windows-sandbox-utils.js'
-            )
-            runtimeConfig = {
-              ...runtimeConfig,
-              windows: {
-                ...runtimeConfig.windows,
-                srtWin: { path: VENDORED_SRT_WIN_EXE },
-              },
-            }
           }
 
           // Layered last so it applies to a settings file and to
@@ -697,8 +795,10 @@ async function main(): Promise<void> {
               })
           } else if (process.platform === 'win32') {
             // env carries the proxy vars the sandboxed child must inherit.
-            const { argv, env } =
-              await SandboxManager.wrapWithSandboxArgv(command)
+            const { argv, env } = await SandboxManager.wrapWithSandboxArgv(
+              command,
+              options.binShell,
+            )
             // No slot to displace: libuv passes only the stdio array's
             // entries to the child as CRT descriptors, so the control fd
             // is not among them (an inheritable HANDLE still reaches the
@@ -719,13 +819,13 @@ async function main(): Promise<void> {
             // The wrap can take seconds over a large tree.
             const sandboxedCommand = await SandboxManager.wrapWithSandbox(
               command,
-              undefined,
+              options.binShell,
               undefined,
               interrupted.signal,
             )
             aboutToSpawn()
             const spawned = spawn(sandboxedCommand, {
-              shell: true,
+              shell: options.binShell || true,
               stdio: sandboxedStdio(controlFd),
             })
             child = spawned

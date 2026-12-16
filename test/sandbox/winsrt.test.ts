@@ -670,17 +670,47 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
     )
   })
 
-  it('resolveSrtWin: no path → throws naming VENDORED_SRT_WIN_EXE', () => {
-    // No implicit vendor fallback — the message tells the embedder
-    // how to opt in explicitly.
-    expect(() => resolveSrtWin()).toThrow(
-      /set windows\.srtWin\.path[\s\S]*VENDORED_SRT_WIN_EXE/,
-    )
-    // {} (path absent at runtime despite the type) hits the same
-    // no-path branch; cast keeps tsc-test clean.
-    expect(() => resolveSrtWin({} as SrtWinConfig)).toThrow(
-      /VENDORED_SRT_WIN_EXE/,
-    )
+  it('resolveSrtWin: no explicit path → prefers co-located srt-win.exe, then VENDORED_SRT_WIN_EXE', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'srt-win-resolve-'))
+    try {
+      const fakeExec = join(tmp, 'srt.exe')
+      const colocated = join(tmp, 'srt-win.exe')
+      const fakeVendored = join(tmp, 'vendored-srt-win.exe')
+
+      // Neither exists -> throws srt_win_not_found naming both candidates
+      expect(() =>
+        resolveSrtWin(undefined, {
+          execPath: fakeExec,
+          vendoredPath: fakeVendored,
+        }),
+      ).toThrow(/srt-win\.exe not found/)
+
+      // Only vendored exists -> falls back to vendored
+      writeFileSync(fakeVendored, 'mz')
+      expect(
+        resolveSrtWin({} as SrtWinConfig, {
+          execPath: fakeExec,
+          vendoredPath: fakeVendored,
+        }),
+      ).toEqual({
+        exe: fakeVendored,
+        prependArgs: [SRT_WIN_DISPATCH_ARG1],
+      })
+
+      // Co-located exists -> preferred FIRST over vendored
+      writeFileSync(colocated, 'mz')
+      expect(
+        resolveSrtWin(undefined, {
+          execPath: fakeExec,
+          vendoredPath: fakeVendored,
+        }),
+      ).toEqual({
+        exe: colocated,
+        prependArgs: [SRT_WIN_DISPATCH_ARG1],
+      })
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
   })
 
   it('VENDORED_SRT_WIN_EXE: absolute path to the arch-specific vendored exe', () => {

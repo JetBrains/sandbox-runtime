@@ -143,6 +143,24 @@ impl Mask {
     }
 }
 
+/// Write/delete/DACL/owner rights denied to `sandbox-runtime-users` on
+/// `%ProgramData%\sandbox-runtime-runner`, leaving `SYNCHRONIZE`,
+/// `READ_CONTROL` and `FILE_READ_EXEC` open so `CreateProcessWithLogonW`
+/// and restricted-token children can load staged `srt-win.exe` copies
+/// while no sandboxed process can create, modify, rename or delete them.
+pub const fn runner_store_deny_bits() -> u32 {
+    const WRITE_OWNER: u32 = 0x0008_0000;
+    Mask::FILE_GENERIC_WRITE
+        .with(Mask::DELETE)
+        .with(Mask::FILE_DELETE_CHILD)
+        .with(Mask::FILE_WRITE_ATTRIBUTES)
+        .with(Mask::WRITE_DAC)
+        .without(Mask::SYNCHRONIZE)
+        .without(Mask::READ_CONTROL)
+        .bits()
+        | WRITE_OWNER
+}
+
 impl std::ops::BitOr for Mask {
     type Output = Self;
     fn bitor(self, r: Self) -> Self {

@@ -778,6 +778,8 @@ pub struct WfpStatus {
     pub state: &'static str,
     pub filters: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub wfp_mode: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub port_range: Option<[u16; 2]>,
     /// Whether the set opens loopback: read from the filters when
     /// elevated, else from the install record.
@@ -900,6 +902,7 @@ pub fn filter_status(sublayer: &GUID) -> Result<WfpStatus> {
     Ok(WfpStatus {
         state: if have_block { "installed" } else { "absent" },
         filters: tags.len(),
+        wfp_mode: None,
         port_range,
         allow_loopback: tags_open_loopback(&tags),
         loopback_notice: None,
@@ -912,6 +915,7 @@ fn cannot_read(e: anyhow::Error) -> WfpStatus {
     WfpStatus {
         state: "cannot-read",
         filters: 0,
+        wfp_mode: None,
         port_range: None,
         allow_loopback: false,
         loopback_notice: None,
@@ -1144,6 +1148,7 @@ mod tests {
         WfpStatus {
             state,
             filters: 0,
+            wfp_mode: None,
             port_range: None,
             allow_loopback: false,
             loopback_notice: None,

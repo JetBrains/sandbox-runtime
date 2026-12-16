@@ -62,6 +62,34 @@ pub fn require_current_setup() -> Result<SetupInfo> {
     Ok(info)
 }
 
+/// Whether WFP network filters were installed (`"wfp"`, default) or
+/// omitted via `srt-win install --no-wfp` (`"none"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WfpMode {
+    Wfp,
+    None,
+}
+
+impl WfpMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            WfpMode::Wfp => "wfp",
+            WfpMode::None => "none",
+        }
+    }
+
+    pub fn parse_stored(raw: Option<&str>) -> Result<Self> {
+        match raw {
+            None | Some("wfp") => Ok(WfpMode::Wfp),
+            Some("none") => Ok(WfpMode::None),
+            Some(other) => Err(anyhow!(
+                "recorded WFP mode '{other}' is not one this build knows"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SetupInfo {
     pub sandbox_user: String,
@@ -69,6 +97,7 @@ pub struct SetupInfo {
     pub sandbox_group_sid: String,
     pub marker_version: u32,
     pub created_at_unix: u64,
+    pub wfp_mode: WfpMode,
 }
 
 /// Guard the one piece of install state that must stay on the
@@ -140,7 +169,53 @@ pub fn provision_machine_store(sandbox_group_sid: &str) -> Result<std::path::Pat
     ] {
         let _ = std::fs::remove_file(dir.join(f));
     }
+    provision_runner_store(sandbox_group_sid)?;
     Ok(dir)
+}
+
+/// Provision `%ProgramData%\sandbox-runtime-runner`: owned by
+/// Administrators, write-denied for `sandbox-runtime-users`, writable
+/// by `BUILTIN\Users` (non-elevated brokers stage verified
+/// `<sha256>\srt-win.exe` copies here when running from a private
+/// `%USERPROFILE%` folder), and read+execute for `Everyone`.
+pub fn provision_runner_store(sandbox_group_sid: &str) -> Result<std::path::PathBuf> {
+    let dir = state_db::runner_store_dir()?;
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("create runner staging dir {}", dir.display()))?;
+    let dir_str = dir
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("runner staging dir is not UTF-8"))?;
+    let h = match crate::acl::open_for_security_no_follow(dir_str) {
+        Ok(h) => h,
+        Err(e) if format!("{e:#}").contains("reparse point") => {
+            std::fs::remove_dir(&dir)
+                .with_context(|| format!("remove planted reparse point {}", dir.display()))?;
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("recreate runner staging dir {}", dir.display()))?;
+            crate::acl::open_for_security_no_follow(dir_str)?
+        }
+        Err(e) => return Err(e),
+    };
+    crate::acl::set_handle_owner_admins(&h, "runner staging dir")
+        .context("take ownership of runner staging dir")?;
+    let sddl = format!(
+        "D:P(D;OICI;0x{:x};;;{sandbox_group_sid})\
+         (A;OICI;FA;;;SY)\
+         (A;OICI;FA;;;BA)\
+         (A;OICI;0x1301bf;;;BU)\
+         (A;OICI;0x1200a9;;;WD)",
+        crate::acl::runner_store_deny_bits(),
+    );
+    crate::acl::set_handle_dacl_from_sddl(&h, &sddl, "runner staging dir")?;
+    Ok(dir)
+}
+
+/// Whether `%ProgramData%\sandbox-runtime-runner` exists as a non-reparse directory.
+pub fn runner_store_ready() -> bool {
+    let Ok(dir) = state_db::runner_store_dir() else {
+        return false;
+    };
+    std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 
 /// Record the install: identity + marker into
@@ -151,7 +226,7 @@ pub fn provision_machine_store(sandbox_group_sid: &str) -> Result<std::path::Pat
 /// HKLM\SOFTWARE). `MarkerVersion` is written LAST: registry writes
 /// are not transactional across values, so the marker is the commit
 /// point a crashed install never reaches.
-pub fn write_setup(u: &user::ProvisionedUser) -> Result<()> {
+pub fn write_setup(u: &user::ProvisionedUser, wfp_mode: WfpMode) -> Result<()> {
     let blob = dpapi::protect_machine(u.password.as_bytes())?;
     let (base, _) = crate::reg::Key::create(crate::reg::BASE, None)?;
     // A --force re-install under a DIFFERENT sandbox-user name must
@@ -183,6 +258,7 @@ pub fn write_setup(u: &user::ProvisionedUser) -> Result<()> {
     base.set_sz("SandboxUser", &u.username)?;
     base.set_sz("SandboxUserSid", &u.sid)?;
     base.set_sz("SandboxGroupSid", &u.group_sid)?;
+    base.set_sz("WfpMode", wfp_mode.as_str())?;
     base.set_qword(
         "CreatedAt",
         std::time::SystemTime::now()
@@ -353,13 +429,21 @@ pub fn read_setup() -> Result<Option<SetupInfo>> {
         // repair is re-running the elevated install.
         return Ok(None);
     };
+    let wfp_mode = WfpMode::parse_stored(base.get_sz("WfpMode")?.as_deref())?;
     Ok(Some(SetupInfo {
         sandbox_user,
         sandbox_user_sid,
         sandbox_group_sid,
         marker_version,
         created_at_unix: base.get_qword("CreatedAt")?.unwrap_or(0),
+        wfp_mode,
     }))
+}
+
+/// Recorded WFP mode (`Some(WfpMode::Wfp)` / `Some(WfpMode::None)`), or
+/// `None` when no setup record is present.
+pub fn read_wfp_mode() -> Result<Option<WfpMode>> {
+    Ok(read_setup()?.map(|s| s.wfp_mode))
 }
 
 /// Registry value (MULTI_SZ): one `<sublayer guid>=<mode>` line per
@@ -618,6 +702,9 @@ pub fn trust_ca(der: &crate::cert_store::CertDer, cred: &SandboxCred, sb_sid: &s
 /// uninstall/install retries), the base key and `AmbientDenies`
 /// value survive; otherwise the whole tree is deleted.
 pub fn clear_setup() -> Result<()> {
+    if let Ok(rdir) = state_db::runner_store_dir() {
+        let _ = std::fs::remove_dir_all(&rdir);
+    }
     let kept = ambient_recorded_paths()?;
     if kept.is_empty() {
         return crate::reg::delete_tree();
@@ -629,6 +716,7 @@ pub fn clear_setup() -> Result<()> {
             "SandboxUser",
             "SandboxUserSid",
             "SandboxGroupSid",
+            "WfpMode",
             "MarkerVersion",
             "CreatedAt",
             LOOPBACK_MODES_VALUE,
@@ -701,5 +789,15 @@ mod tests {
             assert!(e.contains("marker version mismatch"), "{e}");
             assert!(e.contains("re-run `srt-win install`"), "{e}");
         }
+    }
+
+    #[test]
+    fn wfp_mode_roundtrip_and_default() {
+        assert_eq!(WfpMode::parse_stored(None).unwrap(), WfpMode::Wfp);
+        assert_eq!(WfpMode::parse_stored(Some("wfp")).unwrap(), WfpMode::Wfp);
+        assert_eq!(WfpMode::parse_stored(Some("none")).unwrap(), WfpMode::None);
+        assert_eq!(WfpMode::Wfp.as_str(), "wfp");
+        assert_eq!(WfpMode::None.as_str(), "none");
+        assert!(WfpMode::parse_stored(Some("bogus")).is_err());
     }
 }

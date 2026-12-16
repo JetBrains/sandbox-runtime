@@ -84,4 +84,6 @@ Remove-LocalUser -Name srt-sandbox -ea SilentlyContinue
 Remove-LocalGroup -Name sandbox-runtime-users -ea SilentlyContinue
 Remove-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList' `
   -Name srt-sandbox -ea SilentlyContinue
+Remove-Item (Join-Path $env:ProgramData 'sandbox-runtime-runner') -Recurse -Force -ea SilentlyContinue
+Remove-Item (Join-Path $env:PUBLIC '.sandbox-runtime-runner') -Recurse -Force -ea SilentlyContinue
 exit 0
