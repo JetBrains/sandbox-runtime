@@ -104,7 +104,9 @@ import {
   verifyWindowsWfpEgress,
   resolveSrtWin,
   WindowsSandboxError,
+  windowsWfpNotInstalledMessage,
   type SrtWinSpawn,
+  type WindowsWfpMode,
   type WindowsBinShell,
   type WindowsFsAccessSet,
   DEFAULT_WINDOWS_PROXY_PORT_RANGE,
@@ -292,6 +294,10 @@ let windowsProfileRead: 'granted' | 'absent' | undefined
 let windowsProfileReadWarnings: WindowsProfileReadWarning[] = []
 // Windows: what this initialize() found when it refreshed the grant.
 let windowsProfileReadRefresh: WindowsProfileGrantResult | undefined
+// Windows: recorded WFP mode (`'wfp'` or `'none'`) and loopback mode from
+// `srt-win user status` captured at `initialize()`.
+let windowsWfpMode: WindowsWfpMode | undefined
+let windowsInstalledAllowLoopback: boolean | undefined
 
 /** Something about the profile read grant that the user should be shown. */
 export interface WindowsProfileReadWarning {
@@ -818,6 +824,16 @@ async function filterNetworkRequest(
     }
   }
 
+  // Allow-all passthrough when `network.unrestricted: true` is active on a
+  // Windows machine where WFP filters ARE installed (so egress routes through
+  // the local proxy instead of hitting the WFP block filter).
+  if (config.network.unrestricted === true) {
+    logForDebugging(
+      `Allowed by network.unrestricted passthrough: ${host}:${port}`,
+    )
+    return true
+  }
+
   // Check allowed domains
   for (const allowedDomain of config.network.allowedDomains) {
     if (matchesDomainPatternWithPort(canonicalHost, port, allowedDomain)) {
@@ -1294,11 +1310,14 @@ async function initializeSteps(
   // An mxc session it cannot run is refused before any CA, proxy or
   // sandbox is set up; what to try next is the caller's decision.
   let mxcSdk: MxcSdk | undefined
-  if (
-    getPlatform() === 'windows' &&
-    !unrestrictedNetwork &&
-    runtimeConfig.windows?.backend === 'mxc'
-  ) {
+  if (getPlatform() === 'windows' && runtimeConfig.windows?.backend === 'mxc') {
+    if (unrestrictedNetwork) {
+      config = undefined
+      throw new WindowsSandboxError(
+        'backend_unsupported',
+        'network.unrestricted is not supported on the mxc backend',
+      )
+    }
     if (runtimeConfig.network.tlsTerminate) {
       throw new WindowsSandboxError(
         'backend_unsupported',
@@ -1347,6 +1366,9 @@ async function initializeSteps(
         'wfp_loopback_mismatch',
         deps.loopbackMismatch,
       )
+    }
+    if (deps.wfpNotInstalled) {
+      throw new WindowsSandboxError('wfp_not_installed', deps.wfpNotInstalled)
     }
     throw new Error(
       `Sandbox dependencies not available: ${deps.errors.join(', ')}`,
@@ -1422,20 +1444,6 @@ async function initializeSteps(
   // wrap-time) means the host gets a single actionable error before
   // any per-exec work happens, instead of exit-15 on every command.
   if (getPlatform() === 'windows') {
-    // The WFP egress fence is keyed on the srt-sandbox SID and is
-    // install-scoped, not session-scoped: skipping the proxy here would
-    // hand back a child with ZERO connectivity - the opposite of what the
-    // flag promises. Fail before any provisioning work happens.
-    if (unrestrictedNetwork) {
-      config = undefined
-      throw new WindowsSandboxError(
-        'unrestricted_network_unsupported',
-        `network.unrestricted is not supported on Windows: egress for the ` +
-          `sandbox user is blocked machine-wide by the WFP fence, which ` +
-          `only permits the loopback proxy port range, so bypassing the ` +
-          `proxy yields no network at all. Remove network.unrestricted.`,
-      )
-    }
     if (mxcSdk) {
       // Compile the session policy ONCE: the probe checks the same
       // expanded fs sets and the same policy SHAPE (including the
@@ -1515,6 +1523,23 @@ async function initializeSteps(
       config = undefined
       throw new WindowsSandboxError('reinstall_required', staleSetup)
     }
+    const effectiveWfpMode: WindowsWfpMode = u.wfpMode ?? 'wfp'
+    if (effectiveWfpMode === 'none' && !unrestrictedNetwork) {
+      config = undefined
+      throw new WindowsSandboxError(
+        'wfp_not_installed',
+        windowsWfpNotInstalledMessage({
+          sublayerGuid:
+            runtimeConfig.windows?.sublayerGuid ??
+            runtimeConfig.windows?.wfpSublayerGuid,
+          proxyPortRange: runtimeConfig.windows?.proxyPortRange,
+          sandboxUser: runtimeConfig.windows?.sandboxUser,
+          allowLoopback: runtimeConfig.network?.allowLocalBinding === true,
+        }),
+      )
+    }
+    windowsWfpMode = effectiveWfpMode
+    windowsInstalledAllowLoopback = u.allowLoopback
     // initialize() writes the profile read grant only to narrow one
     // already there (windowsProfileGrantRefreshable).
     windowsProfileReadWarnings = []
@@ -1763,11 +1788,14 @@ async function initializeSteps(
       // The egress probe, under the token this session's commands
       // get; anything but a refused connect throws, and so does an
       // install whose loopback mode is not this session's. Remembered
-      // per account and loopback mode.
+      // per account and loopback mode. Skipped when `network.unrestricted`
+      // is active (`--no-wfp` has no WFP fence; WFP-installed runs use
+      // allow-all local proxy passthrough).
       const allowLoopback = runtimeConfig.network?.allowLocalBinding === true
       if (
-        windowsWfpVerifiedFor !== sb ||
-        windowsWfpVerifiedLoopback !== allowLoopback
+        !unrestrictedNetwork &&
+        (windowsWfpVerifiedFor !== sb ||
+          windowsWfpVerifiedLoopback !== allowLoopback)
       ) {
         await verifyWindowsWfpEgress({
           proxyPortRange: runtimeConfig.windows?.proxyPortRange,
@@ -1794,16 +1822,23 @@ async function initializeSteps(
       windowsFsSbUserSid = undefined
       windowsFsStampedSet = undefined
       windowsProfileRead = undefined
+      windowsWfpMode = undefined
+      windowsInstalledAllowLoopback = undefined
       config = undefined
       throw e
     }
   }
 
-  // Nothing to initialize when network policy is off: no proxy listener, no
-  // Linux socat bridge, no auth token. managerContext stays undefined, so
-  // getProxyPort()/getSocksProxyPort() report undefined and reset() has
-  // nothing to tear down.
-  if (unrestrictedNetwork) {
+  // Nothing to initialize when network policy is off — EXCEPT on Windows
+  // when WFP filters ARE installed (`windowsWfpMode !== 'none'`), where we
+  // start the local HTTP/SOCKS mux proxy in allow-all passthrough mode so
+  // WFP does not blackhole egress.
+  const needsWindowsUnrestrictedProxy =
+    getPlatform() === 'windows' &&
+    !windowsMxcState &&
+    unrestrictedNetwork &&
+    windowsWfpMode !== 'none'
+  if (unrestrictedNetwork && !needsWindowsUnrestrictedProxy) {
     logForDebugging(
       'Skipping network infrastructure — network.unrestricted is set',
     )
@@ -1935,6 +1970,7 @@ function checkDependenciesCommon(ripgrepConfig?: RipgrepConfig):
         sandboxUser?: string
         srtWin: SrtWinSpawn
         allowLoopback?: boolean
+        unrestrictedNetwork?: boolean
       }
     } {
   if (!isSupportedPlatform()) {
@@ -1980,6 +2016,7 @@ function checkDependenciesCommon(ripgrepConfig?: RipgrepConfig):
         // not the configured one is an error.
         ...(config && {
           allowLoopback: config.network?.allowLocalBinding === true,
+          unrestrictedNetwork: config.network?.unrestricted === true,
         }),
       },
     }
@@ -3231,10 +3268,30 @@ async function wrapWithSandboxArgv(
           'SandboxManager.spawnSandboxed() instead of wrapWithSandboxArgv().',
       )
     }
+    const isUnrestricted = isNetworkUnrestricted(customConfig)
+    if (windowsWfpMode === 'none' && !isUnrestricted) {
+      throw new WindowsSandboxError(
+        'wfp_not_installed',
+        windowsWfpNotInstalledMessage({
+          sublayerGuid:
+            customConfig?.windows?.sublayerGuid ??
+            config?.windows?.sublayerGuid ??
+            config?.windows?.wfpSublayerGuid,
+          proxyPortRange:
+            customConfig?.windows?.proxyPortRange ??
+            config?.windows?.proxyPortRange,
+          sandboxUser:
+            customConfig?.windows?.sandboxUser ?? config?.windows?.sandboxUser,
+        }),
+      )
+    }
     const hasNetworkConfig =
       customConfig?.network?.allowedDomains !== undefined ||
       config?.network?.allowedDomains !== undefined
-    if (hasNetworkConfig) {
+    const useWindowsProxy = isUnrestricted
+      ? windowsWfpMode !== 'none'
+      : hasNetworkConfig
+    if (useWindowsProxy) {
       await waitForNetworkInitialization()
     }
     const credentialRestrictions = getCredentialRestrictions(
@@ -3334,6 +3391,7 @@ async function wrapWithSandboxArgv(
       (customConfig?.network?.allowLocalBinding ?? getAllowLocalBinding()) ===
       true
     if (
+      !isUnrestricted &&
       windowsWfpVerifiedLoopback !== undefined &&
       wantsLoopback !== windowsWfpVerifiedLoopback
     ) {
@@ -3346,12 +3404,15 @@ async function wrapWithSandboxArgv(
     return wrapCommandWithSandboxWindows({
       command,
       commandId: options?.commandId,
-      httpProxyPort: hasNetworkConfig ? getProxyPort() : undefined,
-      socksProxyPort: hasNetworkConfig ? getSocksProxyPort() : undefined,
-      proxyAuthToken: hasNetworkConfig ? proxyAuthToken : undefined,
+      httpProxyPort: useWindowsProxy ? getProxyPort() : undefined,
+      socksProxyPort: useWindowsProxy ? getSocksProxyPort() : undefined,
+      proxyAuthToken: useWindowsProxy ? proxyAuthToken : undefined,
       // `srt-win exec` launches nothing unless this is the loopback mode
-      // the install recorded: a difference is refused, never ignored.
-      allowLoopback: wantsLoopback,
+      // the install recorded (unless `--unrestricted-network` is set).
+      allowLoopback: isUnrestricted
+        ? (windowsInstalledAllowLoopback ?? false)
+        : wantsLoopback,
+      unrestrictedNetwork: isUnrestricted,
       // mode:'deny' env vars are structurally absent (fresh
       // srt-sandbox profile env). mode:'mask' sentinels are
       // passed via the --env overlay so the sandboxed child sees
@@ -3381,7 +3442,11 @@ async function wrapWithSandboxArgv(
       // The roots initialize() granted persistently; their capability
       // SIDs are what let this command write them.
       writeRoots: windowsFsStampedSet?.grantWrite,
-      binShell: parseWindowsBinShell(binShell),
+      binShell: parseWindowsBinShell(
+        binShell ??
+          customConfig?.windows?.binShell ??
+          config?.windows?.binShell,
+      ),
       srtWin: customConfig?.windows?.srtWin
         ? resolveSrtWin(customConfig.windows.srtWin)
         : (srtWinSpawn ?? resolveSrtWin(config?.windows?.srtWin)),
@@ -3828,6 +3893,8 @@ async function reset(): Promise<void> {
   windowsProfileRead = undefined
   windowsProfileReadWarnings = []
   windowsProfileReadRefresh = undefined
+  windowsWfpMode = undefined
+  windowsInstalledAllowLoopback = undefined
   windowsCapableSrtWin.clear()
   // MXC applies policy per spawn and leaves no host state behind, so
   // there is no ACL/user state to unwind: only the loaded SDK and the

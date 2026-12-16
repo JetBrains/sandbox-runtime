@@ -62,6 +62,7 @@ export {
 export {
   WindowsSandboxError,
   getSrtWinPath,
+  getColocatedSrtWinExe,
   resolveSrtWin,
   VENDORED_SRT_WIN_EXE,
   checkWindowsSandboxStatus,
@@ -81,6 +82,7 @@ export {
   checkWindowsDependenciesAsync,
   uninstallWindowsSandbox,
   windowsInstallInstructions,
+  windowsWfpNotInstalledMessage,
   stampWindowsAcl,
   restoreWindowsAcl,
   grantWindowsAcl,
@@ -105,6 +107,7 @@ export {
   WINDOWS_ALLOW_LOOPBACK_EFFECT,
   WINDOWS_LOOPBACK_PROBE_PORT,
   SRT_WIN_DISPATCH_ARG1,
+  SRT_WIN_EXIT_WFP_NOT_INSTALLED,
 } from './sandbox/windows-sandbox-utils.js'
 export type {
   WindowsSandboxErrorCode,
@@ -115,6 +118,7 @@ export type {
   WindowsSeclogonState,
   WindowsInstallOptions,
   WindowsInstallResult,
+  WindowsWfpMode,
   WindowsWfpStatus,
   WindowsAclStampOptions,
   WindowsAclGrantOptions,

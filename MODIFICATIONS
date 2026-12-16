@@ -11,12 +11,15 @@ Modification: Linux standalone builds discover apply-seccomp beside the executab
 
 Modification: Added an opt-in skipUserNamespace configuration flag. On Linux it omits --unshare-user so the sandbox starts where the kernel refuses a user namespace (a chrooted guest); it is accepted only when bwrap is setuid root and the caller is not root, and fails otherwise. --cap-drop ALL, --unshare-pid and --proc /proc are kept. Default behavior is unchanged.
 
-Distribution: Native macOS and Linux x64/arm64 executables are built and smoke-tested by release-junie.yml. Linux releases include an architecture-matched apply-seccomp helper; bubblewrap, socat and ripgrep remain system dependencies. See docs/jetbrains-build.md for the tested baseline and THIRD-PARTY for bundled dependency notices.
+Modification: Added Phase 1 Windows standalone sandbox support: executable-relative srt-win.exe discovery beside srt.exe, SHA-256-verified machine-store runner staging (%ProgramData%\sandbox-runtime-runner) so two-hop CreateProcessWithLogonW succeeds when srt-win.exe lives under a private %USERPROFILE% directory without a profile read grant, WFP-less installation (srt-win install --no-wfp / srt windows-install --no-wfp recording wfp_mode = "none"), windows-status (--json), network.unrestricted: true on Windows (direct network on --no-wfp installs, allow-all local proxy passthrough when WFP filters are installed, and fail-closed refusal when network.unrestricted is false on a --no-wfp install), and configurable inner shells (--bin-shell / windows.binShell) with MSYS/Git bash.exe quoting and piped stdin forwarding.
+
+Distribution: Native macOS, Linux and Windows x64/arm64 executables are built and smoke-tested by release-junie.yml. Linux releases include an architecture-matched apply-seccomp helper (bubblewrap, socat and ripgrep remain system dependencies); Windows releases include an architecture-matched srt-win.exe helper. See docs/jetbrains-build.md for the tested baseline and THIRD-PARTY for bundled dependency notices.
 
 Files added by JetBrains are not listed. Modified upstream files (checked by scripts/check-modifications.sh):
   - .gitignore
   - README.md
   - src/cli.ts
+  - src/index.ts
   - src/sandbox/generate-seccomp-filter.ts
   - src/sandbox/linux-sandbox-utils.ts
   - src/sandbox/macos-sandbox-utils.ts
@@ -25,5 +28,16 @@ Files added by JetBrains are not listed. Modified upstream files (checked by scr
   - src/sandbox/windows-sandbox-utils.ts
   - test/cli.test.ts
   - test/config-validation.test.ts
+  - test/public-exports.test.ts
   - test/sandbox/allow-read.test.ts
+  - test/sandbox/winsrt.test.ts
   - test/sandbox/wrap-with-sandbox.test.ts
+  - vendor/srt-win-src/ci/cleanup.ps1
+  - vendor/srt-win-src/src/acl.rs
+  - vendor/srt-win-src/src/cli.rs
+  - vendor/srt-win-src/src/install.rs
+  - vendor/srt-win-src/src/launch.rs
+  - vendor/srt-win-src/src/logon.rs
+  - vendor/srt-win-src/src/runner.rs
+  - vendor/srt-win-src/src/state_db.rs
+  - vendor/srt-win-src/src/wfp.rs

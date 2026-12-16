@@ -18,7 +18,9 @@
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
-use std::io::Read;
+use windows::Win32::Foundation::{ERROR_BROKEN_PIPE, HANDLE};
+use windows::Win32::Storage::FileSystem::ReadFile;
+use windows::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
 
 use crate::launch;
 
@@ -79,17 +81,34 @@ pub struct RunnerSpec {
     pub capability_sids: Vec<String>,
 }
 
-/// Read a 4-byte little-endian length prefix followed by that many
-/// bytes of JSON from stdin. The length prefix lets the runner know
-/// when the spec ends without the broker closing the write end
-/// (which it does anyway — the prefix is just robustness against a
-/// future stdin-after-spec use).
-fn read_cmd_from_stdin() -> Result<RunnerCmd> {
-    let mut stdin = std::io::stdin().lock();
+/// Read exact `dst.len()` bytes from raw Win32 handle `h` without user-space
+/// buffering, leaving any subsequent stdin bytes in the OS pipe for the
+/// sandboxed child process to read.
+fn read_exact_handle(h: HANDLE, mut dst: &mut [u8]) -> Result<()> {
+    if h.0.is_null() || (h.0 as isize) == -1 {
+        return Err(anyhow!("stdin handle is invalid"));
+    }
+    while !dst.is_empty() {
+        let mut read = 0u32;
+        match unsafe { ReadFile(h, Some(dst), Some(&mut read), None) } {
+            Ok(()) if read == 0 => {
+                return Err(anyhow!("unexpected EOF reading runner spec from stdin"));
+            }
+            Ok(()) => {
+                dst = &mut dst[read as usize..];
+            }
+            Err(e) if e.code() == ERROR_BROKEN_PIPE.to_hresult() => {
+                return Err(anyhow!("broken pipe (unexpected EOF) reading runner spec"));
+            }
+            Err(e) => return Err(e).context("ReadFile(runner stdin)"),
+        }
+    }
+    Ok(())
+}
+
+fn read_cmd_from_handle(h: HANDLE) -> Result<RunnerCmd> {
     let mut len_buf = [0u8; 4];
-    stdin
-        .read_exact(&mut len_buf)
-        .context("runner: read spec length prefix from stdin")?;
+    read_exact_handle(h, &mut len_buf).context("runner: read spec length prefix from stdin")?;
     let len = u32::from_le_bytes(len_buf) as usize;
     // Sanity cap — the spec is a few KB; anything in the MB range
     // means the broker/runner are out of sync.
@@ -99,10 +118,16 @@ fn read_cmd_from_stdin() -> Result<RunnerCmd> {
         ));
     }
     let mut buf = vec![0u8; len];
-    stdin
-        .read_exact(&mut buf)
-        .context("runner: read spec body from stdin")?;
+    read_exact_handle(h, &mut buf).context("runner: read spec body from stdin")?;
     serde_json::from_slice(&buf).context("runner: parse spec JSON")
+}
+
+/// Read a 4-byte little-endian length prefix followed by that many
+/// bytes of JSON from raw `STD_INPUT_HANDLE`. Unbuffered so trailing
+/// bytes piped after the spec remain unread for the child process.
+fn read_cmd_from_stdin() -> Result<RunnerCmd> {
+    let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) }.context("GetStdHandle(STD_INPUT_HANDLE)")?;
+    read_cmd_from_handle(h)
 }
 
 /// Serialize `cmd` as `<u32 LE length><JSON>`. Broker-side helper —
@@ -237,5 +262,40 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn unbuffered_spec_read_leaves_child_stdin_intact() {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Storage::FileSystem::WriteFile;
+        use windows::Win32::System::Pipes::CreatePipe;
+
+        let mut r = HANDLE::default();
+        let mut w = HANDLE::default();
+        unsafe { CreatePipe(&mut r, &mut w, None, 0) }.unwrap();
+
+        let cmd = RunnerCmd::Exec(RunnerSpec {
+            argv: vec!["bash.exe".into(), "-c".into(), "cat".into()],
+            env_overlay: vec![],
+            write_restricted_token: true,
+            capability_sids: vec![],
+        });
+        let mut payload = encode_cmd(&cmd).unwrap();
+        let trailing = b"hello from piped stdin\nsecond line\n";
+        payload.extend_from_slice(trailing);
+
+        let mut wrote = 0u32;
+        unsafe { WriteFile(w, Some(&payload), Some(&mut wrote), None) }.unwrap();
+        assert_eq!(wrote as usize, payload.len());
+        unsafe { CloseHandle(w) }.unwrap();
+
+        let decoded = read_cmd_from_handle(r).unwrap();
+        assert!(matches!(decoded, RunnerCmd::Exec(s) if s.argv[0] == "bash.exe"));
+
+        let mut rest = vec![0u8; 64];
+        let mut read = 0u32;
+        unsafe { ReadFile(r, Some(&mut rest), Some(&mut read), None) }.unwrap();
+        unsafe { CloseHandle(r) }.unwrap();
+        assert_eq!(&rest[..read as usize], trailing);
     }
 }

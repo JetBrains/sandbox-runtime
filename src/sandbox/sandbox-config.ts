@@ -1066,11 +1066,12 @@ export const SrtWinConfigSchema = z.object({
   path: z
     .string()
     .min(1)
+    .optional()
     .describe(
-      'Path to the srt-win binary. Pass the exported ' +
-        'VENDORED_SRT_WIN_EXE constant to use the packaged ' +
-        'vendor/srt-win/<arch>/srt-win.exe (see its WARNING: in a dev ' +
-        'checkout that file may sit inside your sandbox write grant). ' +
+      'Path to the srt-win binary. When omitted, sandbox-runtime checks ' +
+        'path.join(path.dirname(process.execPath), "srt-win.exe") first, ' +
+        'falling back to the packaged vendor/srt-win/<arch>/srt-win.exe ' +
+        '(VENDORED_SRT_WIN_EXE). ' +
         'The binary is spawned with the `--srt-win` argv[1] sentinel so ' +
         "a multicall dispatcher can route to srt-win's CLI.",
     ),
@@ -1141,10 +1142,20 @@ export const WindowsConfigSchema = z.object({
         'permit only covers ports in that range.',
     ),
   srtWin: SrtWinConfigSchema.optional().describe(
-    'How to locate/invoke the srt-win helper binary. `srtWin.path` is ' +
-      'required to use the Windows sandbox — your own (multicall) binary, ' +
-      'or the exported VENDORED_SRT_WIN_EXE constant for the packaged exe.',
+    'How to locate/invoke the srt-win helper binary. When omitted, ' +
+      'resolves srt-win.exe beside process.execPath first, then ' +
+      'VENDORED_SRT_WIN_EXE.',
   ),
+  binShell: z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      'Default inner shell executable or token used to run sandboxed ' +
+        'commands on Windows when binShell is not passed per call ' +
+        '(e.g. "C:\\\\Program Files\\\\Git\\\\bin\\\\bash.exe", "cmd", ' +
+        '"powershell", "pwsh").',
+    ),
 })
 
 /**

@@ -24,6 +24,7 @@ const PUBLIC_VALUE_EXPORTS = [
   'NetworkConfigSchema',
   'RipgrepConfigSchema',
   'SRT_WIN_DISPATCH_ARG1',
+  'SRT_WIN_EXIT_WFP_NOT_INSTALLED',
   'SandboxInitializeConflictError',
   'SandboxManager',
   'SandboxRuntimeConfigSchema',
@@ -45,6 +46,7 @@ const PUBLIC_VALUE_EXPORTS = [
   'forgetWindowsProfileRead',
   'forgetWindowsProfileReadAsync',
   'generateCa',
+  'getColocatedSrtWinExe',
   'getDefaultWritePaths',
   'getSrtWinPath',
   'getWindowsProfileReadStatus',
@@ -79,6 +81,7 @@ const PUBLIC_VALUE_EXPORTS = [
   'windowsStateDir',
   'windowsTrustCa',
   'windowsTrustCaAsync',
+  'windowsWfpNotInstalledMessage',
   'writeRootsOf',
 ]
 

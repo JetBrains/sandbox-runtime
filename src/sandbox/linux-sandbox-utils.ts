@@ -1264,6 +1264,12 @@ export type SandboxDependencyCheck = {
    * is not the configured `network.allowLocalBinding`.
    */
   loopbackMismatch?: string
+  /**
+   * Windows: the error in `errors` that says the machine was installed
+   * with `--no-wfp` (`wfp_mode = "none"`) while network restrictions
+   * (`network.unrestricted !== true`) were requested.
+   */
+  wfpNotInstalled?: string
 }
 
 /**

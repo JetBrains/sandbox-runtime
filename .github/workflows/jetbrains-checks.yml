@@ -28,6 +28,9 @@ jobs:
         with:
           bun-version: 1.4.2
 
+      - name: Setup Rust toolchain
+        run: rustup toolchain install
+
       - run: ./scripts/check-modifications.sh
 
       - run: npm ci --ignore-scripts

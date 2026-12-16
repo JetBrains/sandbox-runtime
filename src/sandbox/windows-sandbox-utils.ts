@@ -183,6 +183,12 @@ export type WindowsSandboxErrorCode =
    * proxy would leave the child with no network at all rather than
    * with unfiltered network. Rejected at `initialize()`.
    */
+  /**
+   * `network.unrestricted` was false/omitted on a machine installed with
+   * `--no-wfp` (`wfp_mode = "none"`), or `wfp verify` was called against
+   * a `--no-wfp` install (`srt-win` exit **27**).
+   */
+  | 'wfp_not_installed'
   | 'unrestricted_network_unsupported'
 
 /**
@@ -246,6 +252,8 @@ export const WINDOWS_ALLOW_LOOPBACK_EFFECT =
  * `loopback-mismatch` (elevated callers only): the filters' loopback
  * mode is not the one the install recorded; re-install.
  */
+export type WindowsWfpMode = 'wfp' | 'none'
+
 export type WindowsWfpStatus =
   | 'absent'
   | 'installed'
@@ -256,6 +264,8 @@ export interface WindowsWfpStatusResult {
   state: WindowsWfpStatus
   /** Live filter count from BFE enum; `0` on `cannot-read`. */
   filters: number
+  /** Recorded install WFP mode (`'wfp'` or `'none'`), when setup marker exists. */
+  wfpMode?: WindowsWfpMode
   /** `[low, high]` for the loopback PERMIT, when known. */
   portRange?: [number, number]
   /**
@@ -371,6 +381,10 @@ export interface WindowsSandboxUserStatus {
    * does not report it.
    */
   setupVersion?: number
+  /** Recorded install WFP mode (`'wfp'` or `'none'`), when setup marker exists. */
+  wfpMode?: WindowsWfpMode
+  /** Recorded loopback mode when `wfpMode === 'wfp'`. */
+  allowLoopback?: boolean
   /**
    * The calling (real) user's SID — the broker's identity, surfaced
    * for diagnostics. The DENY-ACE trustee is `srt-sandbox`'s SID
@@ -565,6 +579,11 @@ export interface WindowsSandboxParams {
    */
   allowLoopback?: boolean
   /**
+   * Pass `--unrestricted-network` to `srt-win exec` (`network.unrestricted: true`).
+   * Required on machines installed with `--no-wfp` (`wfp_mode = "none"`).
+   */
+  unrestrictedNetwork?: boolean
+  /**
    * `mode: 'mask'` credential env vars — sentinel values the
    * sandboxed child should see in place of the real credentials.
    * Threaded through the `--env` overlay so the runner forwards
@@ -731,10 +750,19 @@ export const VENDORED_SRT_WIN_EXE: string = path.join(
  *
  * @throws if neither candidate exists.
  */
+/**
+ * Candidate `srt-win.exe` co-located beside `process.execPath` (used by
+ * standalone `bun build --compile` distributions where `import.meta.url`
+ * points into `B:\~BUN\root\...` rather than the filesystem).
+ */
+export function getColocatedSrtWinExe(execPath = process.execPath): string {
+  return path.join(path.dirname(execPath), 'srt-win.exe')
+}
+
 export function getSrtWinPath(): string {
   const root = repoRoot()
   const arch = nodeArchToDir[process.arch]
-  const candidates: string[] = []
+  const candidates: string[] = [getColocatedSrtWinExe()]
   if (arch) {
     candidates.push(path.join(root, 'vendor', 'srt-win', arch, 'srt-win.exe'))
   }
@@ -793,22 +821,49 @@ export type SrtWinSpawn = Readonly<{
  *
  * @throws if `cfg.path` is unset or names a missing file.
  */
-export function resolveSrtWin(cfg?: SrtWinConfig): SrtWinSpawn {
-  if (cfg?.path === undefined) {
-    throw new WindowsSandboxError(
-      'srt_win_not_found',
-      `no srt-win path configured; set windows.srtWin.path (e.g. to the ` +
-        `exported VENDORED_SRT_WIN_EXE constant for the packaged binary)`,
-    )
+/**
+ * Resolve the `srt-win` spawn target from config.
+ *
+ * Resolution order (mirroring Linux `apply-seccomp` discovery in
+ * `generate-seccomp-filter.ts`):
+ *   1. Explicit `cfg.path` (if provided — throws immediately if missing,
+ *      with no silent fallback).
+ *   2. `path.join(path.dirname(process.execPath), 'srt-win.exe')` if it
+ *      exists on disk (standalone `srt.exe` builds where `import.meta.url`
+ *      points into `B:\~BUN\root\...`).
+ *   3. {@link VENDORED_SRT_WIN_EXE} if it exists on disk.
+ *
+ * {@link SRT_WIN_DISPATCH_ARG1} is prepended so a multicall dispatcher
+ * routes on `argv[1]` (the standalone binary strips it harmlessly).
+ */
+export function resolveSrtWin(
+  cfg?: SrtWinConfig,
+  opts?: { execPath?: string; vendoredPath?: string },
+): SrtWinSpawn {
+  if (cfg?.path !== undefined) {
+    if (!fs.existsSync(cfg.path)) {
+      throw new WindowsSandboxError(
+        'srt_win_not_found',
+        `windows.srtWin.path is set to '${cfg.path}' but the file does ` +
+          `not exist`,
+      )
+    }
+    return { exe: cfg.path, prependArgs: [SRT_WIN_DISPATCH_ARG1] }
   }
-  if (!fs.existsSync(cfg.path)) {
-    throw new WindowsSandboxError(
-      'srt_win_not_found',
-      `windows.srtWin.path is set to '${cfg.path}' but the file does ` +
-        `not exist`,
-    )
+  const colocated = getColocatedSrtWinExe(opts?.execPath)
+  if (fs.existsSync(colocated)) {
+    return { exe: colocated, prependArgs: [SRT_WIN_DISPATCH_ARG1] }
   }
-  return { exe: cfg.path, prependArgs: [SRT_WIN_DISPATCH_ARG1] }
+  const vendored = opts?.vendoredPath ?? VENDORED_SRT_WIN_EXE
+  if (fs.existsSync(vendored)) {
+    return { exe: vendored, prependArgs: [SRT_WIN_DISPATCH_ARG1] }
+  }
+  throw new WindowsSandboxError(
+    'srt_win_not_found',
+    `srt-win.exe not found. Looked in '${colocated}' and '${vendored}'. ` +
+      `Place srt-win.exe next to srt.exe, build vendor/srt-win, or set ` +
+      `windows.srtWin.path.`,
+  )
 }
 
 // ────────────────────────────────────────────────────────────────────
@@ -885,6 +940,8 @@ export const SRT_WIN_EXIT_SESSION_ENDED = 26
 export const SRT_WIN_EXIT_HELD_BY_OTHERS = 22
 /** `srt-win profile grant`'s exit code for "nothing was changed: sandbox sessions or commands are running". */
 export const SRT_WIN_EXIT_GRANT_BLOCKED = 24
+/** `srt-win`'s exit code when WFP is required but the machine was installed with `--no-wfp`. */
+export const SRT_WIN_EXIT_WFP_NOT_INSTALLED = 27
 
 /** One row of `srt-win`'s `{"held_by": […]}`, said as what it is. */
 function describeWindowsHolder(h: {
@@ -1103,6 +1160,7 @@ function runSrtWinJsonAllowFail<T>(
 type RawWfpStatus = {
   state: WindowsWfpStatus
   filters: number
+  wfp_mode?: string
   port_range?: [number, number]
   allow_loopback?: boolean
   user_sid?: string
@@ -1119,6 +1177,9 @@ function mapWfpStatus(raw: RawWfpStatus): WindowsWfpStatusResult {
   return {
     state: raw.state,
     filters: raw.filters,
+    ...(raw.wfp_mode === 'wfp' || raw.wfp_mode === 'none'
+      ? { wfpMode: raw.wfp_mode }
+      : {}),
     ...(raw.port_range && { portRange: raw.port_range }),
     allowLoopback: raw.allow_loopback === true,
     ...(raw.user_sid && { userSid: raw.user_sid }),
@@ -1140,6 +1201,8 @@ type RawUserStatus = {
   cred_present: boolean
   marker_version?: number | null
   setup_version?: number | null
+  wfp_mode?: string | null
+  allow_loopback?: boolean | null
   real_user_sid: string
   ca_cert_thumb?: string | null
   ca_cert_pem?: string | null
@@ -1256,6 +1319,12 @@ function mapUserStatus(raw: RawUserStatus): WindowsSandboxUserStatus {
     }),
     ...(typeof raw.setup_version === 'number' && {
       setupVersion: raw.setup_version,
+    }),
+    ...(raw.wfp_mode === 'wfp' || raw.wfp_mode === 'none'
+      ? { wfpMode: raw.wfp_mode }
+      : {}),
+    ...(typeof raw.allow_loopback === 'boolean' && {
+      allowLoopback: raw.allow_loopback,
     }),
     realUserSid: raw.real_user_sid,
     ...(raw.ca_cert_thumb && { caCertThumb: raw.ca_cert_thumb }),
@@ -1413,6 +1482,8 @@ type RawWfpVerify = {
   open_loopback_probe?: string
   residuals?: string[]
   allow_loopback_mismatch?: boolean
+  wfp_mode?: string
+  wfp_not_installed?: boolean
   hint?: string
 }
 
@@ -1425,6 +1496,7 @@ export interface WindowsInstallContext {
   proxyPortRange?: readonly [number, number]
   sandboxUser?: string
   allowLoopback?: boolean
+  unrestrictedNetwork?: boolean
 }
 
 /**
@@ -1565,6 +1637,18 @@ export function interpretWindowsWfpVerify(
   const session: WindowsInstallContext = {
     ...install,
     allowLoopback: raw.allow_loopback ?? install.allowLoopback,
+  }
+  if (raw.wfp_not_installed || r.status === SRT_WIN_EXIT_WFP_NOT_INSTALLED) {
+    throw new WindowsSandboxError(
+      'wfp_not_installed',
+      raw.hint ??
+        windowsWfpNotInstalledMessage({
+          sublayerGuid: install.sublayerGuid,
+          proxyPortRange: install.proxyPortRange,
+          sandboxUser: install.sandboxUser,
+          allowLoopback: install.allowLoopback,
+        }),
+    )
   }
   if (r.status === 19 || raw.allow_loopback_mismatch) {
     throw new WindowsSandboxError(
@@ -2181,6 +2265,12 @@ export interface WindowsInstallOptions {
    */
   force?: boolean
   /**
+   * Provision the `srt-sandbox` account, group, setup marker (`wfp_mode = "none"`)
+   * and ambient write-deny ACEs WITHOUT installing WFP network filters.
+   * Sessions on this install require `network.unrestricted: true`.
+   */
+  noWfp?: boolean
+  /**
    * How long to wait for the self-elevating install subprocess.
    * Defaults to {@link INSTALL_TIMEOUT_MS}.
    */
@@ -2269,6 +2359,12 @@ function installTimeoutMs(opts: { timeoutMs?: number }): number {
 }
 
 function installArgs(opts: WindowsInstallOptions): string[] {
+  if (opts.noWfp && (opts.allowLoopback || opts.proxyPortRange)) {
+    throw new WindowsSandboxError(
+      'install_config_conflict',
+      'installWindowsSandbox: noWfp cannot be combined with allowLoopback or proxyPortRange',
+    )
+  }
   const args = ['install']
   if (opts.sublayerGuid) args.push('--sublayer-guid', opts.sublayerGuid)
   if (opts.proxyPortRange) {
@@ -2280,6 +2376,7 @@ function installArgs(opts: WindowsInstallOptions): string[] {
   if (opts.allowLoopback) args.push('--allow-loopback')
   if (opts.sandboxUser) args.push('--sandbox-user', opts.sandboxUser)
   if (opts.force) args.push('--force')
+  if (opts.noWfp) args.push('--no-wfp')
   return args
 }
 
@@ -2999,6 +3096,13 @@ function parseSrtWinLaunchError(
           'wfp_loopback_mismatch',
           j.message ?? "the installed loopback mode is not this session's",
           'exec',
+        )
+      }
+      if (j.code === 'wfp_not_installed') {
+        return new WindowsSandboxError(
+          'wfp_not_installed',
+          j.message ?? windowsWfpNotInstalledMessage({}),
+          subcommand,
         )
       }
       if (j.code === 'seclogon_disabled') {
@@ -4445,6 +4549,7 @@ export function wrapCommandWithSandboxWindows(p: WindowsSandboxParams): {
   argv.push('--write-restricted-token')
   for (const r of p.writeRoots ?? []) argv.push('--write-root', r)
   if (p.allowLoopback) argv.push('--allow-loopback')
+  if (p.unrestrictedNetwork) argv.push('--unrestricted-network')
   for (const d of p.denyRead ?? []) argv.push('--deny-read', d)
   for (const a of p.denyReadExcept ?? []) argv.push('--deny-read-except', a)
   for (const d of p.denyWrite ?? []) argv.push('--deny-write', d)
@@ -4644,22 +4749,37 @@ function settle<T>(fn: () => T): PromiseSettledResult<T> {
  * `user status` already failed); the async caller has already run
  * both probes concurrently and its thunk returns the settled result.
  */
+export function windowsWfpNotInstalledMessage(
+  ctx: WindowsInstallContext = {},
+): string {
+  return (
+    `The Windows sandbox on this machine was installed with --no-wfp ` +
+    `(wfp_mode=none; no WFP network fence) and cannot enforce network ` +
+    `restrictions (network.unrestricted is false). Either set ` +
+    `network.unrestricted: true (--unrestricted-network), or re-run the ` +
+    `install with WFP enabled (one UAC prompt):\n` +
+    windowsInstallCommandLines(windowsInstallFlags(ctx, true))
+  )
+}
+
 function interpretDependencyProbes(
   install: WindowsInstallContext,
   user: PromiseSettledResult<WindowsSandboxUserStatus>,
   getWfp: () => PromiseSettledResult<WindowsWfpStatusResult>,
 ): SandboxDependencyCheck {
-  const { sublayerGuid, allowLoopback } = install
+  const { sublayerGuid, allowLoopback, unrestrictedNetwork } = install
   const errors: string[] = []
   const warnings: string[] = []
   const mode = (open: boolean): string => (open ? 'open' : 'closed')
   let reinstallRequired: string | undefined
   let loopbackMismatch: string | undefined
+  let wfpNotInstalled: string | undefined
   const result = (): SandboxDependencyCheck => ({
     errors,
     warnings,
     ...(reinstallRequired && { reinstallRequired }),
     ...(loopbackMismatch && { loopbackMismatch }),
+    ...(wfpNotInstalled && { wfpNotInstalled }),
   })
 
   // 2. Sandbox user provisioned + credential readable.
@@ -4702,24 +4822,39 @@ function interpretDependencyProbes(
     return result()
   }
   const ws = wfp.value
+  const effectiveWfpMode = us.wfpMode ?? ws.wfpMode
+  if (us.provisioned && us.credPresent && effectiveWfpMode === 'none') {
+    if (unrestrictedNetwork === true) {
+      logForDebugging(
+        `[Sandbox Windows] installed with --no-wfp (wfp_mode=none); ` +
+          `network.unrestricted is true — skipping WFP filter checks`,
+      )
+      return result()
+    }
+    wfpNotInstalled = windowsWfpNotInstalledMessage(install)
+    errors.push(wfpNotInstalled)
+    return result()
+  }
   if (ws.state === 'cannot-read') {
     logForDebugging(
       `[Sandbox Windows] wfp status cannot-read (non-elevated): ${ws.hint}`,
     )
   } else if (ws.state === 'loopback-mismatch') {
     // The filters in place are not the ones the install recorded.
-    errors.push(
-      `WFP filters under sublayer ${sublayerGuid ?? '(default)'} cannot ` +
-        `be used: their loopback mode ` +
-        `(${ws.allowLoopback ? 'open' : 'closed'}) is not the one the ` +
-        `install recorded. Re-run the install for this configuration ` +
-        `(one UAC prompt):\n  ` +
-        windowsInstallCommand(install, true),
-    )
+    if (!unrestrictedNetwork) {
+      errors.push(
+        `WFP filters under sublayer ${sublayerGuid ?? '(default)'} cannot ` +
+          `be used: their loopback mode ` +
+          `(${ws.allowLoopback ? 'open' : 'closed'}) is not the one the ` +
+          `install recorded. Re-run the install for this configuration ` +
+          `(one UAC prompt):\n  ` +
+          windowsInstallCommand(install, true),
+      )
+    }
   } else if (ws.state !== 'installed') {
     // 'absent'. If the user is also not-provisioned, the user-state
     // error above already gave the right instruction; don't repeat.
-    if (us.provisioned && us.credPresent) {
+    if (us.provisioned && us.credPresent && !unrestrictedNetwork) {
       errors.push(
         `WFP filters not installed under sublayer ` +
           `${sublayerGuid ?? '(default)'}. ` +
@@ -4742,6 +4877,7 @@ function interpretDependencyProbes(
     (ws.state === 'installed' || ws.state === 'cannot-read')
   if (
     fenced &&
+    !unrestrictedNetwork &&
     allowLoopback !== undefined &&
     ws.allowLoopback !== allowLoopback
   ) {

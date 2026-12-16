@@ -29,19 +29,28 @@
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use std::ffi::c_void;
+use std::io::Read;
 use std::mem::{size_of, zeroed};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle as StdAsRawHandle;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_DIRECTORY, ERROR_LOGON_FAILURE, ERROR_NOT_SUPPORTED, ERROR_PIPE_BUSY,
-    ERROR_SERVICE_DISABLED, ERROR_SERVICE_DOES_NOT_EXIST, GENERIC_READ, HANDLE,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_DIRECTORY, ERROR_LOGON_FAILURE, ERROR_NOT_SUPPORTED,
+    ERROR_PIPE_BUSY, ERROR_SERVICE_DISABLED, ERROR_SERVICE_DOES_NOT_EXIST, GENERIC_READ, HANDLE,
     HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_MODE,
-    FILE_WRITE_ATTRIBUTES, GetDriveTypeW, OPEN_EXISTING, PIPE_ACCESS_OUTBOUND, ReadFile,
-    SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT, WriteFile,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAGS_AND_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+    FILE_TYPE_PIPE, FILE_WRITE_ATTRIBUTES, GetDriveTypeW, GetFileInformationByHandle, GetFileType,
+    OPEN_EXISTING, PIPE_ACCESS_OUTBOUND, ReadFile, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+    WriteFile,
 };
+use windows::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+use windows::Win32::System::IO::CancelSynchronousIo;
 use windows::Win32::System::Pipes::{
     CreateNamedPipeW, CreatePipe, NAMED_PIPE_MODE, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -441,6 +450,327 @@ fn pump(src: HANDLE, dst: HANDLE) {
     }
 }
 
+// ─── Verified runner staging ────────────────────────────────────────
+
+/// FIPS 180-4 SHA-256 over an in-memory slice, used to key and verify
+/// staged `srt-win.exe` copies before launching them across
+/// `CreateProcessWithLogonW`.
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let mut state = Sha256::new();
+    state.update(data);
+    state.finish()
+}
+
+fn sha256_file(f: &mut std::fs::File) -> Result<[u8; 32]> {
+    let mut state = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).context("read file for SHA-256")?;
+        if n == 0 {
+            break;
+        }
+        state.update(&buf[..n]);
+    }
+    Ok(state.finish())
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn update(&mut self, mut input: &[u8]) {
+        self.total_bytes += input.len() as u64;
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(input.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&input[..take]);
+            self.buf_len += take;
+            input = &input[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while input.len() >= 64 {
+            let (blk, rest) = input.split_at(64);
+            let mut block = [0u8; 64];
+            block.copy_from_slice(blk);
+            self.compress(&block);
+            input = rest;
+        }
+        if !input.is_empty() {
+            self.buf[..input.len()].copy_from_slice(input);
+            self.buf_len = input.len();
+        }
+    }
+
+    fn finish(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes * 8;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+        let mut out = [0u8; 32];
+        for (i, word) in self.h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, slot) in w.iter_mut().take(16).enumerate() {
+            let j = i * 4;
+            *slot = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.h;
+        for (&wi, &ki) in w.iter().zip(Self::K.iter()) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(ki)
+                .wrapping_add(wi);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (slot, delta) in self.h.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+}
+
+/// Verified `srt-win.exe` staged at a machine-readable path, held open
+/// with `FILE_SHARE_READ`-only so nothing can overwrite or delete it
+/// across `CreateProcessWithLogonW` and child execution.
+pub struct StagedRunnerExe {
+    path: PathBuf,
+    _lock: std::fs::File,
+}
+
+impl StagedRunnerExe {
+    pub fn path_str(&self) -> Result<&str> {
+        self.path
+            .to_str()
+            .ok_or_else(|| anyhow!("staged runner executable path is not UTF-8"))
+    }
+}
+
+fn open_locked_no_reparse(path: &Path) -> Result<std::fs::File> {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .with_context(|| format!("open staged runner {}", path.display()))?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &mut info) }
+        .context("GetFileInformationByHandle(staged runner)")?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0 {
+        return Err(anyhow!(
+            "staged runner {} is a reparse point; refusing",
+            path.display()
+        ));
+    }
+    Ok(f)
+}
+
+fn stage_exe_into_root(
+    root: &Path,
+    exe_bytes: &[u8],
+    want_hash: &[u8; 32],
+    hex: &str,
+) -> Result<StagedRunnerExe> {
+    let root_meta = std::fs::symlink_metadata(root)
+        .with_context(|| format!("stat runner store {}", root.display()))?;
+    if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
+        return Err(anyhow!(
+            "runner store {} is not a plain directory",
+            root.display()
+        ));
+    }
+    let dir = root.join(hex);
+    let staged = dir.join("srt-win.exe");
+
+    if let Ok(mut f) = open_locked_no_reparse(&staged)
+        && sha256_file(&mut f).ok().as_ref() == Some(want_hash)
+    {
+        return Ok(StagedRunnerExe {
+            path: staged,
+            _lock: f,
+        });
+    }
+
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("create staged runner dir {}", dir.display()))?;
+    let dir_meta = std::fs::symlink_metadata(&dir)
+        .with_context(|| format!("stat staged runner dir {}", dir.display()))?;
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+        return Err(anyhow!(
+            "staged runner dir {} is a symlink/reparse point",
+            dir.display()
+        ));
+    }
+
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!("srt-win.{}.{nonce:x}.tmp", std::process::id()));
+    {
+        use std::io::Write;
+        let mut tf = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&tmp)
+            .with_context(|| format!("create temp staged runner {}", tmp.display()))?;
+        tf.write_all(exe_bytes)
+            .with_context(|| format!("write temp staged runner {}", tmp.display()))?;
+        tf.sync_all()
+            .with_context(|| format!("sync temp staged runner {}", tmp.display()))?;
+    }
+    if let Err(rename_err) = std::fs::rename(&tmp, &staged) {
+        let _ = std::fs::remove_file(&tmp);
+        if !staged.exists() {
+            return Err(rename_err).with_context(|| {
+                format!(
+                    "rename temp staged runner {} -> {}",
+                    tmp.display(),
+                    staged.display()
+                )
+            });
+        }
+    }
+
+    let mut locked = open_locked_no_reparse(&staged)?;
+    let got_hash = sha256_file(&mut locked)?;
+    if &got_hash != want_hash {
+        drop(locked);
+        let _ = std::fs::remove_file(&staged);
+        return Err(anyhow!(
+            "staged runner {} SHA-256 mismatch after staging",
+            staged.display()
+        ));
+    }
+    Ok(StagedRunnerExe {
+        path: staged,
+        _lock: locked,
+    })
+}
+
+/// Ensure a SHA-256-verified copy of `current_exe()` is staged in a
+/// machine-readable directory (`%ProgramData%\sandbox-runtime-runner`
+/// provisioned by `install`, or `%PUBLIC%\.sandbox-runtime-runner`
+/// covered by ambient `WriteDeny`) and locked with `FILE_SHARE_READ` so
+/// `CreateProcessWithLogonW` as `srt-sandbox` succeeds even when the
+/// caller's `srt-win.exe` lives under a private `%USERPROFILE%` folder
+/// without `--grant-profile-read`.
+pub fn prepare_runner_exe() -> Result<StagedRunnerExe> {
+    let cur = std::env::current_exe().context("current_exe")?;
+    let mut src = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .open(&cur)
+        .with_context(|| format!("open current_exe {}", cur.display()))?;
+    let mut exe_bytes = Vec::new();
+    src.read_to_end(&mut exe_bytes)
+        .with_context(|| format!("read current_exe {}", cur.display()))?;
+    drop(src);
+    let want_hash = sha256_bytes(&exe_bytes);
+    let hex = hex_of(&want_hash);
+
+    if let Ok(store) = crate::state_db::runner_store_dir()
+        && store.exists()
+        && let Ok(staged) = stage_exe_into_root(&store, &exe_bytes, &want_hash, &hex)
+    {
+        return Ok(staged);
+    }
+
+    if let Some(pub_dir) = std::env::var_os("PUBLIC").filter(|s| !s.is_empty()) {
+        let fallback = PathBuf::from(pub_dir).join(".sandbox-runtime-runner");
+        let _ = std::fs::create_dir_all(&fallback);
+        if let Ok(staged) = stage_exe_into_root(&fallback, &exe_bytes, &want_hash, &hex) {
+            return Ok(staged);
+        }
+    }
+
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .open(&cur)
+        .with_context(|| format!("lock current_exe {}", cur.display()))?;
+    Ok(StagedRunnerExe {
+        path: cur,
+        _lock: lock,
+    })
+}
+
 /// Spawn `srt-win runner` as `username`, send `cmd` over stdin, return its
 /// exit code. If `holder` (a waitable process handle) ends first, the runner
 /// and everything it started are terminated: [`HolderGone`].
@@ -452,6 +782,20 @@ pub fn spawn_runner(
     cmd: &crate::runner::RunnerCmd,
     quiet: bool,
     holder: Option<HANDLE>,
+) -> Result<u32> {
+    spawn_runner_with_exe(username, password, sb_sid, cwd, cmd, quiet, holder, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_runner_with_exe(
+    username: &str,
+    password: &str,
+    sb_sid: &str,
+    cwd: Option<&str>,
+    cmd: &crate::runner::RunnerCmd,
+    quiet: bool,
+    holder: Option<HANDLE>,
+    pre_staged: Option<&StagedRunnerExe>,
 ) -> Result<u32> {
     // Mapped/network-drive cwd pre-check: `DRIVE_REMOTE` on the
     // cwd's root means CPWLW would fail inside seclogon with
@@ -478,10 +822,12 @@ pub fn spawn_runner(
     let dbg = std::env::var_os("SANDBOX_RUNTIME_WIN_DEBUG").is_some();
     let mut desk = IsolatedDesk::new(sb_sid).context("broker IsolatedDesk")?;
 
-    let exe = std::env::current_exe().context("current_exe")?;
-    let exe_s = exe
-        .to_str()
-        .ok_or_else(|| anyhow!("current_exe is not UTF-8"))?;
+    let owned_staged = match pre_staged {
+        Some(_) => None,
+        None => Some(prepare_runner_exe()?),
+    };
+    let staged = pre_staged.or(owned_staged.as_ref()).expect("staged runner");
+    let exe_s = staged.path_str()?;
     let exe_w = wstr(exe_s);
     // `lpCommandLine` is parsed via `CommandLineToArgvW`; quote
     // argv[0] so a path with spaces survives. The
@@ -490,11 +836,12 @@ pub fn spawn_runner(
     // spoofed across CPWLW); `run_from_args` strips it before clap so
     // the standalone binary accepts it harmlessly. `runner` is the
     // only real argument.
-    let mut cmdline_w = wstr(&format!(
+    let cmdline_str = format!(
         "{} {} runner",
         quote_arg(exe_s),
         crate::cli::SRT_WIN_DISPATCH_ARG1,
-    ));
+    );
+    let mut cmdline_w = wstr(&cmdline_str);
     let user_w = wstr(username);
     let domain_w = wstr(".");
     let mut pw_w = wstr(password);
@@ -526,7 +873,7 @@ pub fn spawn_runner(
     // the new logon, and nothing else. So no
     // `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` is needed (or possible —
     // there's no `STARTUPINFOEX` overload).
-    let r = unsafe {
+    let mut r = unsafe {
         CreateProcessWithLogonW(
             PCWSTR(user_w.as_ptr()),
             PCWSTR(domain_w.as_ptr()),
@@ -547,6 +894,42 @@ pub fn spawn_runner(
             &mut pi,
         )
     };
+    // When the caller's working directory is a private local directory
+    // not granted to `srt-sandbox` (e.g. launching `srt.exe` from inside
+    // `%USERPROFILE%` without `--grant-profile-read` while writing to an
+    // external workspace), `seclogon` cannot open `lpCurrentDirectory`
+    // for `SYNCHRONIZE` and fails with `ERROR_ACCESS_DENIED` or
+    // `ERROR_DIRECTORY`. Retry once with `lpCurrentDirectory = NULL`
+    // (skipping UNC paths, which keep the typed `MappedDriveCwd` error).
+    if let Err(ref first_err) = r
+        && cwd_w.is_some()
+        && !cwd.is_some_and(|c| c.starts_with(r"\\"))
+        && (first_err.code() == ERROR_ACCESS_DENIED.to_hresult()
+            || first_err.code() == ERROR_DIRECTORY.to_hresult())
+    {
+        if dbg {
+            eprintln!(
+                "srt-win: spawn_runner: CPWLW failed on cwd={cwd:?} ({}); retrying with default cwd",
+                first_err.code().0 as u32
+            );
+        }
+        let mut retry_cmdline_w = wstr(&cmdline_str);
+        r = unsafe {
+            CreateProcessWithLogonW(
+                PCWSTR(user_w.as_ptr()),
+                PCWSTR(domain_w.as_ptr()),
+                PCWSTR(pw_w.as_ptr()),
+                LOGON_WITH_PROFILE,
+                PCWSTR(exe_w.as_ptr()),
+                Some(PWSTR(retry_cmdline_w.as_mut_ptr())),
+                CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                None,
+                PCWSTR::null(),
+                &si,
+                &mut pi,
+            )
+        };
+    }
     // Scrub the UTF-16 password buffer now that seclogon has it.
     // (The UTF-8 source is zeroed by `SandboxCred::Drop`; this is a
     // separate heap allocation.) Before any `?` so the scrub runs
@@ -671,19 +1054,37 @@ pub fn spawn_runner(
             ));
         }
     }
-    drop(stdin.broker);
 
-    // Pump stdout/stderr on dedicated threads. `HANDLE` wraps a
-    // `*mut c_void` which is `!Send`; the value is just an opaque
-    // index into the process's handle table, so cast to `isize` for
-    // the move and reconstruct inside the thread. Broker stdio
-    // handles are not OwnedHandle — they're owned by the process,
-    // not us.
+    // Pump stdout/stderr on dedicated threads (and piped/redirected
+    // caller stdin on `Exec`, leaving console/probe stdin at EOF).
     let bout = std::io::stdout().as_raw().0 as isize;
     let berr = std::io::stderr().as_raw().0 as isize;
     let so = stdout.broker.into_raw().0 as isize;
     let se = stderr.broker.into_raw().0 as isize;
     let h = |v: isize| HANDLE(v as *mut c_void);
+    let forward_stdin = if matches!(cmd, crate::runner::RunnerCmd::Exec(_)) {
+        let bin = unsafe { GetStdHandle(STD_INPUT_HANDLE) }.unwrap_or_default();
+        if !bin.0.is_null() && (bin.0 as isize) != -1 {
+            let ft = unsafe { GetFileType(bin) };
+            (ft == FILE_TYPE_PIPE || ft == FILE_TYPE_DISK).then_some(bin.0 as isize)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let t_in = if let Some(bin_raw) = forward_stdin {
+        let si_raw = stdin.broker.into_raw().0 as isize;
+        Some(std::thread::spawn(move || {
+            pump(h(bin_raw), h(si_raw));
+            unsafe {
+                let _ = CloseHandle(h(si_raw));
+            }
+        }))
+    } else {
+        drop(stdin.broker);
+        None
+    };
     let t_out = std::thread::spawn(move || {
         pump(h(so), h(bout));
         unsafe {
@@ -700,9 +1101,19 @@ pub fn spawn_runner(
     if wait_for_child_or_holder(child.process(), holder) == Ended::HolderGone {
         // The whole tree, now: the runner (which takes its own job,
         // and so the command, with it) and then this job.
+        if let Some(ref t) = t_in {
+            unsafe {
+                let _ = CancelSynchronousIo(HANDLE(t.as_raw_handle()));
+            }
+        }
         drop(child);
         drop(job);
         return Err(anyhow::Error::new(HolderGone));
+    }
+    if let Some(ref t) = t_in {
+        unsafe {
+            let _ = CancelSynchronousIo(HANDLE(t.as_raw_handle()));
+        }
     }
     let _ = t_out.join();
     let _ = t_err.join();
@@ -1032,5 +1443,53 @@ mod tests {
         // left to the CPWLW post-check.
         assert_eq!(cwd_drive_root(r"\\?\C:\x"), None);
         assert_eq!(cwd_drive_root(r"\\.\pipe\x"), None);
+    }
+
+    #[test]
+    fn sha256_matches_nist_vectors_and_stages_verified_binary() {
+        assert_eq!(
+            hex_of(&sha256_bytes(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_of(&sha256_bytes(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_of(&sha256_bytes(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "srt-win-stage-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let payload = b"MZ-fake-srt-win-binary-payload-for-test";
+        let want = sha256_bytes(payload);
+        let hex = hex_of(&want);
+
+        let staged1 = stage_exe_into_root(&root, payload, &want, &hex).unwrap();
+        assert!(staged1.path.ends_with("srt-win.exe"));
+        // While `staged1` holds `FILE_SHARE_READ`-only, any write open is denied.
+        assert!(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&staged1.path)
+                .is_err(),
+            "write open must fail while staged runner lock is held"
+        );
+        // Concurrent read/stage by another broker succeeds via fast-path.
+        let staged2 = stage_exe_into_root(&root, payload, &want, &hex).unwrap();
+        assert_eq!(staged1.path, staged2.path);
+        drop(staged1);
+        drop(staged2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

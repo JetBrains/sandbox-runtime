@@ -849,7 +849,21 @@ pub(crate) fn open_memory_db_for_tests() -> Connection {
 /// pre-created directory is healed there by taking ownership and
 /// rewriting the DACL.
 pub fn machine_store_dir() -> Result<PathBuf> {
-    state_dir_from_base(std::env::var_os("ProgramData"), "ProgramData")
+    state_dir_named(std::env::var_os("ProgramData"), "ProgramData", "sandbox-runtime")
+}
+
+/// Machine-wide runner staging dir: `%ProgramData%\sandbox-runtime-runner`.
+/// Sibling to [`machine_store_dir`] so `%ProgramData%\sandbox-runtime` keeps
+/// its full `sandbox-runtime-users` `FA` deny, while staged `<sha256>\srt-win.exe`
+/// copies here are readable/executable (and write-denied) to `srt-sandbox`
+/// even when the caller's `srt-win.exe` lives under a private `%USERPROFILE%`
+/// folder without `--grant-profile-read`.
+pub fn runner_store_dir() -> Result<PathBuf> {
+    state_dir_named(
+        std::env::var_os("ProgramData"),
+        "ProgramData",
+        "sandbox-runtime-runner",
+    )
 }
 
 /// The per-user SESSION dir: `%LOCALAPPDATA%\sandbox-runtime` —
@@ -863,16 +877,24 @@ pub fn session_store_dir() -> Result<PathBuf> {
     state_dir_from_base(std::env::var_os("LOCALAPPDATA"), "LOCALAPPDATA")
 }
 
+fn state_dir_from_base(base: Option<std::ffi::OsString>, var: &str) -> Result<PathBuf> {
+    state_dir_named(base, var, "sandbox-runtime")
+}
+
 /// Errors if `var` (`%ProgramData%`) is unset,
 /// empty, or yields a non-absolute path — a relative state dir
 /// would put the ACL-protected DB in the CWD and break cross-broker
 /// refcounting/recovery.
-fn state_dir_from_base(base: Option<std::ffi::OsString>, var: &str) -> Result<PathBuf> {
+fn state_dir_named(
+    base: Option<std::ffi::OsString>,
+    var: &str,
+    leaf: &str,
+) -> Result<PathBuf> {
     let base = base
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .ok_or_else(|| anyhow!("{var} not set or empty"))?;
-    let dir = base.join("sandbox-runtime");
+    let dir = base.join(leaf);
     if !dir.is_absolute() {
         bail!(
             "state-DB directory '{}' is not absolute \
